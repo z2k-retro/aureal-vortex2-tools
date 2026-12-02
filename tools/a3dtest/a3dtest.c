@@ -21,6 +21,7 @@
  *   run12 = sync srcresp level midi hrtfgrid: converter response, levels and headroom, the MIDI
  *           synthesiser, and directions between the 15-degree table points (about 9 minutes)
  *   run13 = sync reflhf: reflection tone and level against wall reflectance (about 70 s)
+ *   noa3d = leave A3D closed for whatever tests follow (e.g. "noa3d dssync eax dssync")
  *   run16 = run15 with A3D never opened (dssync instead of sync): DirectSound as the
  *           driver's only client, as in a game's DirectSound mode
  *   run18 = sync wttone: steady tones on a wavetable voice at each common rate (its 4-point
@@ -1996,6 +1997,99 @@ static void t_fallback(void) {
     logmsg("TEST fallback end");
 }
 
+/* EAX 1.0 through DirectSound property sets (Sensaura's EnvironmentFX on the MX400):
+   whether the driver supports it, and what each listener/buffer setting does on the card.
+   Clicks (4 per second) from a 3D hardware buffer in front of the listener, 4 s per step. */
+DEFINE_GUID(EAX1_LISTENER_PROPS, 0x4a4e6fc1, 0xc341, 0x11d1, 0xb7, 0x3a, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+DEFINE_GUID(EAX1_BUFFER_PROPS,   0x4a4e6fc0, 0xc341, 0x11d1, 0xb7, 0x3a, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+typedef struct { DWORD environment; float volume, decay, damping; } EAX1_REVERB;
+enum { EAX1_ALL, EAX1_ENVIRONMENT, EAX1_VOLUME, EAX1_DECAYTIME, EAX1_DAMPING };
+enum { EAX1B_ALL, EAX1B_REVERBMIX };
+
+static LPKSPROPERTYSET g_eax;
+static int g_eaxn;
+static void eax_log_all(void) {
+    EAX1_REVERB r; ULONG got = 0; HRESULT hr;
+    memset(&r, 0, sizeof r);
+    hr = IKsPropertySet_Get(g_eax, &EAX1_LISTENER_PROPS, EAX1_ALL, NULL, 0, &r, sizeof r, &got);
+    L_begin(); L_s("eax: now hr="); L_x(hr); L_s(" env="); L_i((long)r.environment);
+    L_kv("volume", r.volume, 3); L_kv("decay", r.decay, 3); L_kv("damping", r.damping, 3); L_end();
+}
+static void eax_step(int buffer, DWORD id, const char *what, DWORD dval, float fval, int isf) {
+    HRESULT hr = isf ? IKsPropertySet_Set(g_eax, buffer ? &EAX1_BUFFER_PROPS : &EAX1_LISTENER_PROPS, id, NULL, 0, &fval, sizeof fval)
+                     : IKsPropertySet_Set(g_eax, buffer ? &EAX1_BUFFER_PROPS : &EAX1_LISTENER_PROPS, id, NULL, 0, &dval, sizeof dval);
+    L_begin(); L_s("STEP eax n="); L_i(g_eaxn++); L_s(" what="); L_s(what);
+    if (isf) L_kv("value", fval, 3); else { L_s(" value="); L_i((long)dval); }
+    L_s(" hr="); L_x(hr); L_end();
+    if (!buffer) eax_log_all();
+    ds_wait(4000);
+}
+static void t_eax(void) {
+    static const struct { DWORD env; const char *name; } envs[] = {
+        { 0, "generic" }, { 2, "room" }, { 7, "concerthall" }, { 8, "cave" }, { 9, "arena" },
+        { 21, "sewerpipe" }, { 22, "underwater" } };
+    LPDIRECTSOUNDBUFFER b = NULL; LPDIRECTSOUND3DBUFFER b3 = NULL;
+    DSBUFFERDESC1 d; WAVEFORMATEX wf; DWORD bytes, n1, n2, sup = 0; void *data, *p1, *p2; HRESULT hr; int i;
+    logmsg("TEST eax begin (EAX 1.0 property sets; clicks 4/s, 22.05 kHz mono 3D buffer in front, 4 s per step)");
+    if (!ds_open()) return;
+    data = make_sig(SIG_IMPULSE, 22050, 16, 1.0, 0.9, 0, &bytes, &wf);
+    memset(&d, 0, sizeof d); d.dwSize = sizeof d;
+    d.dwFlags = DSBCAPS_LOCHARDWARE | DSBCAPS_STATIC | DSBCAPS_CTRL3D | DSBCAPS_CTRLVOLUME | DSBCAPS_GETCURRENTPOSITION2;
+    d.dwBufferBytes = bytes; d.lpwfxFormat = &wf;
+    hr = IDirectSound_CreateSoundBuffer(g_ds, (LPCDSBUFFERDESC)&d, &b, NULL);
+    L_begin(); L_s("eax: 3D hardware buffer hr="); L_x(hr); L_end();
+    if (FAILED(hr)) {
+        d.dwFlags &= ~DSBCAPS_LOCHARDWARE;
+        hr = IDirectSound_CreateSoundBuffer(g_ds, (LPCDSBUFFERDESC)&d, &b, NULL);
+        L_begin(); L_s("eax: 3D software buffer hr="); L_x(hr); L_end();
+        if (FAILED(hr)) { GlobalFree(data); return; }
+    }
+    if (SUCCEEDED(IDirectSoundBuffer_Lock(b, 0, bytes, &p1, &n1, &p2, &n2, 0))) {
+        memcpy(p1, data, n1); if (p2 && n2) memcpy(p2, (char *)data + n1, n2);
+        IDirectSoundBuffer_Unlock(b, p1, n1, p2, n2);
+    }
+    GlobalFree(data);
+    if (SUCCEEDED(IDirectSoundBuffer_QueryInterface(b, &IID_IDirectSound3DBuffer, (void **)&b3)) && b3)
+        IDirectSound3DBuffer_SetPosition(b3, 0, 0, 2, DS3D_IMMEDIATE);
+    hr = IDirectSoundBuffer_QueryInterface(b, &IID_IKsPropertySet, (void **)&g_eax);
+    L_begin(); L_s("eax: IKsPropertySet hr="); L_x(hr); L_end();
+    if (FAILED(hr) || !g_eax) { g_eax = NULL; if (b3) IDirectSound3DBuffer_Release(b3); ds_free(&b); return; }
+    for (i = 0; i <= EAX1_DAMPING; i++) {
+        sup = 0; hr = IKsPropertySet_QuerySupport(g_eax, &EAX1_LISTENER_PROPS, i, &sup);
+        L_begin(); L_s("eax: listener property "); L_i(i); L_s(" support hr="); L_x(hr); L_s(" flags="); L_x(sup); L_end();
+    }
+    for (i = 0; i <= EAX1B_REVERBMIX; i++) {
+        sup = 0; hr = IKsPropertySet_QuerySupport(g_eax, &EAX1_BUFFER_PROPS, i, &sup);
+        L_begin(); L_s("eax: buffer property "); L_i(i); L_s(" support hr="); L_x(hr); L_s(" flags="); L_x(sup); L_end();
+    }
+    g_eaxn = 0;
+    IDirectSoundBuffer_Play(b, 0, 0, DSBPLAY_LOOPING);
+    L_begin(); L_s("STEP eax n="); L_i(g_eaxn++); L_s(" what=untouched"); L_end();
+    eax_log_all();
+    ds_wait(4000);
+    for (i = 0; i < (int)(sizeof envs / sizeof envs[0]); i++) {
+        char w[40]; lstrcpyA(w, "environment_"); lstrcatA(w, envs[i].name);
+        eax_step(0, EAX1_ENVIRONMENT, w, envs[i].env, 0, 0);
+    }
+    eax_step(0, EAX1_ENVIRONMENT, "environment_cave", 8, 0, 0);
+    eax_step(0, EAX1_VOLUME, "volume", 0, 0.0f, 1);
+    eax_step(0, EAX1_VOLUME, "volume", 0, 0.25f, 1);
+    eax_step(0, EAX1_VOLUME, "volume", 0, 1.0f, 1);
+    eax_step(0, EAX1_DECAYTIME, "decay", 0, 0.5f, 1);
+    eax_step(0, EAX1_DECAYTIME, "decay", 0, 6.0f, 1);
+    eax_step(0, EAX1_DAMPING, "damping", 0, 0.0f, 1);
+    eax_step(0, EAX1_DAMPING, "damping", 0, 2.0f, 1);
+    eax_step(0, EAX1_ENVIRONMENT, "environment_cave", 8, 0, 0);
+    eax_step(1, EAX1B_REVERBMIX, "buffer_reverbmix", 0, 0.0f, 1);
+    eax_step(1, EAX1B_REVERBMIX, "buffer_reverbmix", 0, 0.25f, 1);
+    eax_step(1, EAX1B_REVERBMIX, "buffer_reverbmix", 0, 1.0f, 1);
+    eax_step(0, EAX1_ENVIRONMENT, "environment_generic", 0, 0, 0);
+    IKsPropertySet_Release(g_eax); g_eax = NULL;
+    if (b3) IDirectSound3DBuffer_Release(b3);
+    ds_free(&b);
+    logmsg("TEST eax end");
+}
+
 /* ------------------------------------------------------------------ main */
 typedef void (*TESTFN)(void);
 static const struct { const char *name; TESTFN fn; } tests[] = {
@@ -2006,7 +2100,7 @@ static const struct { const char *name; TESTFN fn; } tests[] = {
     {"multi", t_multi}, {"dsound", t_dsound}, {"elev5", t_elev5}, {"tcsweep", t_tcsweep}, {"click90", t_click90}, {"noise2d", t_noise2d}, {"wtpath", t_wtpath},
     {"srcresp", t_srcresp}, {"midi", t_midi}, {"level", t_level}, {"hrtfgrid", t_hrtfgrid}, {"reflhf", t_reflhf},
     {"dsfill", t_dsfill}, {"dshold", t_dshold}, {"eqhold", t_eqhold}, {"dswt", t_dswt}, {"ds3d", t_ds3d}, {"dsstream", t_dsstream},
-    {"dssync", t_dssync}, {"wttone", t_wttone}, {"wtnoise", t_wtnoise}, {"wtpan", t_wtpan}, {"a3dds", t_a3dds}, {"hlds", t_hlds}, {"hlds2", t_hlds2}, {"fallback", t_fallback},
+    {"dssync", t_dssync}, {"wttone", t_wttone}, {"wtnoise", t_wtnoise}, {"wtpan", t_wtpan}, {"a3dds", t_a3dds}, {"hlds", t_hlds}, {"hlds2", t_hlds2}, {"fallback", t_fallback}, {"eax", t_eax},
 };
 static int g_noa3d;     /* run16: A3D is never opened, so DirectSound is the driver's only client */
 /* default (no arguments): the run-2 suite */
@@ -2059,6 +2153,7 @@ void entry(void) {
 #endif
     {   /* "run16" anywhere on the command line: leave A3D closed */
         const char *c = cmd; for (; *c; c++) if (c[0] == 'r' && c[1] == 'u' && c[2] == 'n' && c[3] == '1' && c[4] == '6') g_noa3d = 1;
+        for (c = cmd; *c; c++) if (c[0] == 'n' && c[1] == 'o' && c[2] == 'a' && c[3] == '3' && c[4] == 'd') g_noa3d = 1;
     }
     if (g_noa3d) logmsg("A3D left closed (run16): DirectSound only");
     else if (!init_a3d()) { MessageBoxA(g_wnd, "A3D initialisation failed - see A3DTEST.LOG", "a3dtest", MB_OK); ExitProcess(1); }
@@ -2072,7 +2167,8 @@ void entry(void) {
         if (!*cmd) break;
         k = 0; while (*cmd && *cmd != ' ' && k < 31) tok[k++] = *cmd++;
         tok[k] = 0;
-        if (seq(tok, "all")) { for (i = 0; i < NTESTS; i++) tests[i].fn(); }
+        if (seq(tok, "noa3d")) { }    /* only leaves A3D closed (above) */
+        else if (seq(tok, "all")) { for (i = 0; i < NTESTS; i++) tests[i].fn(); }
         else if (seq(tok, "v1")) { for (i = 0; i < 12; i++) tests[i].fn(); }
         else if (seq(tok, "run3")) { t_sync(); run_named("elev5"); run_named("tcsweep"); }
         else if (seq(tok, "run13")) { t_sync(); t_reflhf(); }
