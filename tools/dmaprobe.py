@@ -156,6 +156,9 @@ def analyse(r, offs, size, stereo, side):
     """turn output samples into addresses and classify every jump"""
     step = 4 if stereo else 2
     vals = [v for v in r if v]
+    # check run 1: the capture's first two samples are left over from before the stream
+    # (0x117e twice, then the page's start); drop them
+    vals = vals[2:]
     if not vals:
         return dict(samples=0)
     addrs = [(abs(v) - 1) * 2 for v in vals]
