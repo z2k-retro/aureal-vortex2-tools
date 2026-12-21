@@ -26,6 +26,21 @@ show it; this programs the channels directly.
         has its address taken within the page's own 4 KB block (B = 64 fitted run 1). The summary
         lists, for B = 16, 32, 64, 128 and 256, how many starts that rule predicts exactly.
         About 1 minute.
+  sudo ./dmaprobe.py more [--out FILE.npz] [--log FILE]
+        five follow-ups in one run (about 1 minute), each also on its own as a command:
+          formats   every format code (control bits 17-14, 0-15) on a byte ramp (byte at offset o
+                    = o & 0xff), mono, and codes 1 and 8 in stereo: the first output samples show
+                    how each code reads the bytes (8 or 16 bit, signed, a-law, mu-law, order).
+          pagebit   the page nibble's bit 3 (the driver always sets it; meaning unknown) cleared
+                    on every page, against set.
+          end       a two-page stream whose second page has no carry-on, with and without the
+                    page interrupt (control bit 12): what plays after the end, and when the
+                    interrupt-source word (0x2a000) and the status word change, against the output.
+          status    the status word (0x27e00 + ch * 4) read as fast as possible while a stream
+                    plays, mono and stereo: every change, against the output sample.
+          fiforam   no playback: DMA fills a FIFO and the FIFO's memory is read back, for stream
+                    channel 25 and wavetable channels 0, 32 and 63, with pages 64, 66 and 128 bytes
+                    before a 4 KB boundary: does the wavetable engine wrap too?
   sudo ./dmaprobe.py clear      stop the channels, undo the routes, turn bus mastering off
 
 How it reads: every 16-bit word in the buffer holds its own address ((offset >> 1) + 1, and in
@@ -237,9 +252,213 @@ def one(bar, log, quiet, dma, ch, off, aligned, stereo, side, rows, names, size=
     return res
 
 
+# ================================================================ follow-ups
+import bisect
+
+WT_BASE, WT_CFG, WT_CTRL, WT_START, WT_STAT = 0x27000, 0x27600, 0x27900, 0x27b00, 0x27d00
+WT_FIFO_PC, WT_FIFO_DATA = 0x16000, 0x10000
+IRQ_SOURCE = 0x2a000
+NIB = (0xd, 0xe, 0xf, 0xc)
+
+
+def regs_for(wt):
+    if wt:
+        return dict(base=WT_BASE, cfg=WT_CFG, ctrl=WT_CTRL, start=WT_START, stat=WT_STAT, pc=WT_FIFO_PC, data=WT_FIFO_DATA)
+    return dict(base=BASE, cfg=CFG, ctrl=CTRL, start=START, stat=STAT, pc=FIFO_PC, data=FIFO_DATA)
+
+
+def dma_start2(bar, log, ch, offs, sizes, nibs=NIB, ctrl=0x22000, stereo=False, wt=False):
+    """dma_start with every page's size and nibble given, the control word given, and either engine"""
+    R = regs_for(wt); w = sp.w
+    for i in range(64):
+        bar.wr(R['data'] + 0x100 * ch + 4 * i, 0)
+    w(bar, log, R['pc'] + 4 * ch, 0x42000 if stereo else 0x41000, 'fifo: set up')
+    sz = [x - 1 for x in sizes]
+    w(bar, log, R['base'] + 0x10 * ch, IOVA + offs[0], 'base 0')
+    w(bar, log, R['start'] + 4 * ch, 0, 'start page 0')
+    w(bar, log, R['ctrl'] + 4 * ch, ctrl, 'control')
+    w(bar, log, R['cfg'] + 8 * ch, (nibs[0] << 28) | (nibs[1] << 24) | (sz[0] << 12) | sz[1], 'cfg pages 0/1')
+    w(bar, log, R['base'] + 0x10 * ch + 4, IOVA + offs[1], 'base 1')
+    w(bar, log, R['cfg'] + 8 * ch + 4, (nibs[2] << 28) | (nibs[3] << 24) | (sz[2] << 12) | sz[3], 'cfg pages 2/3')
+    w(bar, log, R['base'] + 0x10 * ch + 8, IOVA + offs[2], 'base 2')
+    w(bar, log, R['base'] + 0x10 * ch + 12, IOVA + offs[3], 'base 3')
+    w(bar, log, R['ctrl'] + 4 * ch, ctrl, 'control again')
+    pc = bar.rd(R['pc'] + 4 * ch)
+    w(bar, log, R['pc'] + 4 * ch, 0x42032 if stereo else (pc & 0xfffff) | 0x10, 'fifo: run')
+
+
+def dma_stop2(bar, log, ch, wt=False):
+    R = regs_for(wt)
+    sp.w(bar, log, R['pc'] + 4 * ch, 0, 'fifo: off')
+    sp.w(bar, log, R['ctrl'] + 4 * ch, 0, 'control: off')
+
+
+def capture2(bar, watch=(), dur=0.03):
+    """edgeprobe's capture, also reading the words in `watch` on every pass; returns the output,
+    missed count, and for each watched word its changes as (output sample index, value)"""
+    k = sp.SRC_K
+    PAR6, DB0, DB1 = sp.SRC_CHANNEL_PARAMS[6] + 4 * k, sp.SRC_OUTPUT_DOUBLE_BUFFER + 8 * k, sp.SRC_OUTPUT_DOUBLE_BUFFER + 8 * k + 4
+    rd, wr = bar.rd, bar.wr
+    raw, wraw = [], {a: [] for a in watch}
+    last = {a: None for a in watch}
+    wr(sp.VDB_ACTIVE_SR, rd(sp.VDB_ACTIVE_SR) | (1 << sp.RATE))
+    t0 = time.perf_counter()
+    while time.perf_counter() - t0 < dur:
+        raw.append((rd(PAR6), rd(DB0), rd(DB1)))
+        for a in watch:
+            v = rd(a)
+            if v != last[a]:
+                wraw[a].append((len(raw) - 1, v)); last[a] = v
+    order, seen, first_raw = [], {}, []
+    for ri, (p6, v0, v1) in enumerate(raw):
+        rptr = (p6 >> 8) & 0xff
+        if not order or order[-1] != rptr:
+            order.append(rptr); seen[len(order) - 1] = (sp.s16(v0 & 0xffff), sp.s16(v1 & 0xffff)); first_raw.append(ri)
+    resp, words = [], []
+    for i in range(len(order)):
+        w0, w1 = seen[i]
+        if i == 0:
+            resp.append(w0); words.append(0); continue
+        p0, p1 = seen[i - 1]
+        if w0 != p0 and w1 == p1:
+            resp.append(w0); words.append(0)
+        elif w1 != p1 and w0 == p0:
+            resp.append(w1); words.append(1)
+        else:
+            wi = 1 - words[-1]
+            resp.append(w1 if wi else w0); words.append(wi)
+    steps = [(order[i + 1] - order[i]) & 0xff for i in range(len(order) - 1)]
+    changes = {hex(a): [(bisect.bisect_right(first_raw, ri) - 1, hex(v)) for ri, v in ev] for a, ev in wraw.items()}
+    return resp, sum(x - 1 for x in steps if x > 1), changes
+
+
+def play(bar, quiet, ch, fill, offs, sizes, nibs=NIB, ctrl=0x22000, stereo=False, side='left', watch=(), pre=None):
+    fill()
+    sp.setup(bar, quiet, 0, 13, 0x4000, pattern=[0] * 64)
+    sp.w(bar, quiet, sp.FIFO_VDB_CHANNEL_PC + 4 * sp.FIFO_IN, 0, 'fifo 0 off')
+    if stereo:
+        ins = {0: 0x08, 1: 0x80} if side == 'left' else {0: 0x80, 1: 0x08}
+        pairs = [(ch, 0x50), (ch, 0x51), (0x30, S)]
+    else:
+        ins, pairs = {0: 0x08}, [(ch, 0x50), (0x30, S)]
+    rp.mixer(bar, quiet, 0, ins)
+    rp.routes(bar, quiet, pairs)
+    if pre:
+        pre()
+    dma_start2(bar, quiet, ch, offs, sizes, nibs, ctrl, stereo)
+    time.sleep(0.002)
+    r, missed, changes = capture2(bar, watch)
+    dma_stop2(bar, quiet, ch)
+    rp.unroute(bar, pairs)
+    rp.mixer_off(bar, quiet)
+    sp.clear(bar, quiet)
+    return r, missed, changes
+
+
+def runs(r, n=60):
+    return ep.summarize([v for v in r][:n * 4])[:n]
+
+
+def aligned4(size=0x200):
+    return [0x1000 * (2 * k + 1) for k in range(4)], [size] * 4
+
+
+def fill_bytes(dma):
+    def f():
+        dma.mm[:] = bytes((o & 0xff) for o in range(BUFSZ))
+    return f
+
+
+def t_formats(bar, log, quiet, dma, rows, names, ch=25):
+    offs, sizes = aligned4(0x400)
+    cases = [(f, False) for f in range(16)] + [(1, True), (8, True)]
+    for f, stereo in cases:
+        for side in (('left', 'right') if stereo else ('left',)):
+            ctrl = (f << 14) | 0x2000
+            r, missed, ch_ = play(bar, quiet, ch, fill_bytes(dma), offs, sizes, ctrl=ctrl, stereo=stereo, side=side,
+                                  watch=(STAT + 4 * ch,))
+            st = next((i for i, v in enumerate(r) if v), None)
+            body = r[st:] if st is not None else []
+            name = f'format {f}' + (f', stereo {side}' if stereo else ', mono')
+            log(event='format', case=name, code=f, ctrl=hex(ctrl), missed=missed, samples=len([v for v in body if v]),
+                first=[v for v in body[:48]], stat=ch_[hex(STAT + 4 * ch)][:6])
+            rows.append((r + [0] * 1600)[:1600]); names.append(name)
+
+
+def t_pagebit(bar, log, quiet, dma, rows, names, ch=25):
+    offs, sizes = aligned4()
+    for label, nibs in (('bit 3 set (driver)', NIB), ('bit 3 clear', tuple(n & 7 for n in NIB)),
+                        ('bit 3 clear on page 1 only', (NIB[0], NIB[1] & 7, NIB[2], NIB[3]))):
+        r, missed, ch_ = play(bar, quiet, ch, lambda: dma.fill(), offs, sizes, nibs=nibs, watch=(STAT + 4 * ch,))
+        res = analyse(r, offs, sizes[0], False, None)
+        log(event='pagebit', case=label, nibbles=[hex(n) for n in nibs], missed=missed, stat=ch_[hex(STAT + 4 * ch)][:8], **res)
+        rows.append((r + [0] * 1600)[:1600]); names.append('pagebit ' + label)
+
+
+def t_end(bar, log, quiet, dma, rows, names, ch=25):
+    offs = [0x1000, 0x3000, 0x5000, 0x7000]
+    sizes = [0x100, 0x100, 0x100, 0x100]
+    nibs = (0xd, 0x8, 0x0, 0x0)          # page 0 carries on to 1; page 1 ends (no carry)
+    for label, ctrl in (('no interrupt', 0x22000), ('page interrupt on (bit 12)', 0x23000)):
+        src0 = bar.rd(IRQ_SOURCE)
+        r, missed, ch_ = play(bar, quiet, ch, lambda: dma.fill(), offs, sizes, nibs=nibs, ctrl=ctrl,
+                              watch=(IRQ_SOURCE, STAT + 4 * ch, FIFO_PC + 4 * ch))
+        src1 = bar.rd(IRQ_SOURCE)
+        bar.wr(IRQ_SOURCE, src1 & ~0x4000)
+        src2 = bar.rd(IRQ_SOURCE)
+        vals = [v for v in r if v][2:]
+        addrs = [hex((abs(v) - 1) * 2) for v in vals]
+        st = next((i for i, v in enumerate(r) if v), 0)
+        log(event='end', case=label, ctrl=hex(ctrl), missed=missed, first_output=st,
+            addr_first=addrs[:3], addr_last=addrs[-3:], samples=len(vals),
+            tail=runs(r[st:])[-6:], irq_source_before=hex(src0), irq_source_after=hex(src1),
+            irq_source_after_writing_it_back=hex(src2),
+            irq_changes=ch_[hex(IRQ_SOURCE)][:12], stat_changes=ch_[hex(STAT + 4 * ch)][:60],
+            fifo_pc_changes=ch_[hex(FIFO_PC + 4 * ch)][:20])
+        rows.append((r + [0] * 1600)[:1600]); names.append('end ' + label)
+
+
+def t_status(bar, log, quiet, dma, rows, names, ch=25):
+    offs, sizes = aligned4()
+    for stereo in (False, True):
+        r, missed, ch_ = play(bar, quiet, ch, lambda: dma.fill(stereo_base=offs[0] if stereo else None),
+                              offs, sizes, stereo=stereo, watch=(STAT + 4 * ch,))
+        ev = ch_[hex(STAT + 4 * ch)]
+        hist = {}
+        for _, v in ev:
+            v = int(v, 16)
+            key = hex(v & 0xfff00000)
+            hist[key] = hist.get(key, 0) + 1
+        st = next((i for i, v in enumerate(r) if v), 0)
+        log(event='status', case='stereo' if stereo else 'mono', missed=missed, first_output=st, changes=len(ev),
+            upper_bits_histogram=hist, first_changes=ev[:200])
+        rows.append((r + [0] * 1600)[:1600]); names.append('status ' + ('stereo' if stereo else 'mono'))
+
+
+def t_fiforam(bar, log, quiet, dma):
+    for wt, ch in ((False, 25), (True, 0), (True, 32), (True, 63)):
+        R = regs_for(wt)
+        for off in (0x40, 0x42, 0x80):
+            offs = [0x1000 * (2 * k + 1) - off for k in range(4)]
+            dma.fill()
+            dma_start2(bar, quiet, ch, offs, [0x400] * 4, wt=wt)
+            time.sleep(0.005)
+            words = [bar.rd(R['data'] + 0x100 * ch + 4 * i) for i in range(64)]
+            pc, stv = bar.rd(R['pc'] + 4 * ch), bar.rd(R['stat'] + 4 * ch)
+            dma_stop2(bar, quiet, ch, wt)
+            addrs = [((w & 0xffff) - 1) * 2 if w & 0xffff else None for w in words]
+            rel = [(a - (0x1000 - off) if a is not None else None) for a in addrs]   # offset from page 0's start
+            jumps = [(i, hex(addrs[i - 1]), hex(addrs[i])) for i in range(1, 64)
+                     if addrs[i] is not None and addrs[i - 1] is not None and addrs[i] != addrs[i - 1] + 2]
+            log(event='fiforam', engine='wavetable' if wt else 'stream', ch=ch, start_before_4k=off,
+                fifo_pc=hex(pc), stat=hex(stv), filled=sum(1 for a in addrs if a is not None),
+                words_from_page_start=rel[:64], jumps=jumps,
+                wrapped=any(int(b, 16) == int(a, 16) + 2 - 0x1000 for _, a, b in jumps))
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else ''
-    if cmd not in ('check', 'wrap', 'starts', 'clear'):
+    if cmd not in ('check', 'wrap', 'starts', 'clear', 'more', 'formats', 'pagebit', 'end', 'status', 'fiforam'):
         sys.exit(__doc__)
     if sp.vm_running():
         sys.exit('a QEMU process is running; stop the VM first (this needs the card idle)')
@@ -255,6 +474,8 @@ def main():
     if cmd == 'clear':
         for ch in range(2, 32):
             bar.wr(FIFO_PC + 4 * ch, 0); bar.wr(CTRL + 4 * ch, 0)
+        for ch in range(64):
+            bar.wr(0x16000 + 4 * ch, 0); bar.wr(0x27900 + 4 * ch, 0)
         rp.mixer_off(bar, log); sp.clear(bar, log)
         bus_master(False, log)
         return
@@ -263,7 +484,13 @@ def main():
     import numpy as np
     rows, names = [], []
     try:
-        if cmd == 'starts':
+        if cmd in ('more', 'formats', 'pagebit', 'end', 'status', 'fiforam'):
+            for c, fn in (('formats', t_formats), ('pagebit', t_pagebit), ('end', t_end), ('status', t_status)):
+                if cmd in (c, 'more'):
+                    fn(bar, log, quiet, dma, rows, names)
+            if cmd in ('fiforam', 'more'):
+                t_fiforam(bar, log, quiet, dma)
+        elif cmd == 'starts':
             chans = [int(x) for x in sp.arg('--ch', '25,3', str).split(',')]
             fits = {B: 0 for B in (16, 32, 64, 128, 256)}
             table, total = [], 0
