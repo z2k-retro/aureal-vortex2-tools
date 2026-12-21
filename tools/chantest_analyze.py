@@ -17,7 +17,9 @@ A clean channel shows R near the noise floor, flip% 0, bad 0.
 
 Trace: for every stream (ADB) and wavetable DMA channel the driver touched: when first
 programmed, how many page programs, and how many page programs crossed a 4 KB boundary
-(page base's low 12 bits + page size > 4096), with an example. Each solo stops and restarts
+(page base's low 12 bits + page size > 4096, checked when the base is written: the driver
+writes the size first), with an example. The Win98 driver splits its pages at 4 KB boundaries,
+so it should show none. Each solo stops and restarts
 one buffer twice, 1.5 s apart, which shows as two starts on one channel; those pairs are
 listed in order next to the log's solos, so each buffer can be matched to its channel.
 """
@@ -224,9 +226,9 @@ def analyze_trace(sess, solos):
             adb = reg >= ADB_CFG
             o = reg - (ADB_CFG if adb else WT_CFG)
             key = ('ADB' if adb else 'WT', o // 8); hi = (o >> 2) & 1
-            cfg[key][hi] = val
-            for p in ((2, 3) if hi else (0, 1)):
-                check(key, p, t)
+            cfg[key][hi] = val      # the driver writes a page's size before its base, so a page
+                                    # is checked when its base is written (checking here paired
+                                    # the new size with the old base: false crossings)
         elif ADB_START <= reg < ADB_START + 32 * 4:
             starts[('ADB', (reg - ADB_START) // 4)].append(t)
         elif WT_START <= reg < WT_START + 64 * 4:
