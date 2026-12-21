@@ -128,11 +128,14 @@ def analyze_audio(sess, solos):
     peaks, levels = spectrum_peaks(x, rate, hop, win)
     print(f'\nAUDIO  {len(x) / rate:.1f} s at {rate} Hz\n')
     print(f"{'pass':4} {'buf':>3} {'tone Hz':>8} {'bytes':>6} {'at s':>7} {'L dB':>6} {'R dB':>6} {'R-L':>6} {'flip%':>6} {'resid':>6} {'bad':>5}")
-    pos, need = 0, int(1.0 * 20)
+    # In order: each solo is searched for after the previous one, at most 15 s on (the
+    # guest's clock runs at its own pace, so the log's times only give the order).
+    need, pos = int(0.8 * 20), 0
     for so in solos:
         ok = (np.abs(peaks - so['hz']) < 8) & (levels > -45)
-        i, found = pos, None
-        while i < len(ok):
+        lo, hi = pos, (len(ok) if pos == 0 else min(len(ok), pos + 15 * 20))
+        i, found = lo, None
+        while i < hi:
             if ok[i]:
                 j = i
                 while j < len(ok) and ok[j]:
@@ -143,8 +146,9 @@ def analyze_audio(sess, solos):
             else:
                 i += 1
         if not found:
-            print(f"{so['pas']:4} {so['buf']:>3} {so['hz']:8.2f} {so['bytes']:>6}  not found in the recording"); continue
-        i, j = found; pos = j
+            print(f"{so['pas']:4} {so['buf']:>3} {so['hz']:8.2f} {so['bytes']:>6}  no steady tone where expected"); continue
+        pos = found[1]
+        i, j = found
         a = i * hop + win // 2 + int(0.15 * rate)
         b = (j - 1) * hop + win // 2 - int(0.15 * rate)
         seg = x[a:b]
@@ -189,6 +193,8 @@ def analyze_trace(sess, solos):
             example.setdefault(key, (t, p, b, s))
 
     for raw in f:
+        if t0 is None and 'vfio_region' in raw:
+            t0 = ts(raw.split(None, 1)[0])       # time 0 = first access, as in timeline.txt
         if 'write' not in raw:
             continue
         m = LINE.match(raw)
@@ -207,10 +213,7 @@ def analyze_trace(sess, solos):
             continue
         if reg is None or not (0x27000 <= reg < 0x27d00):
             continue
-        t = ts(m['ts'])
-        if t0 is None:
-            t0 = t
-        t = (t - t0).total_seconds()
+        t = (ts(m['ts']) - t0).total_seconds()
         if ADB_BASE <= reg < ADB_BASE + 32 * 16:
             key = ('ADB', (reg - ADB_BASE) // 16); p = (reg >> 2) & 3
             base[key][p] = val; first.setdefault(key, t); check(key, p, t)
