@@ -4,7 +4,7 @@
 
 CC      ?= cc
 CFLAGS  ?= -O2 -Wall -Wextra
-CPPFLAGS += -Icore
+CPPFLAGS += -Icore -DENABLE_VORTEX2_LOG   # the replayer prints the chip's log
 CORE    = core/snd_vortex2_core.c
 
 all: bin/v2replay

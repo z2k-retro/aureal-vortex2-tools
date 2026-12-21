@@ -249,7 +249,9 @@ main(int argc, char **argv)
     codec[0x28 >> 1] = 0x0080;
     codec[0x26 >> 1] = 0x000f;
 
-    v2_host_t  h = { NULL, mem_read, mem_write, set_irq, timer_arm, clk, cread, cwrite, logmsg };
+    v2_host_t  h = { .priv = NULL, .mem_read = mem_read, .mem_write = mem_write, .set_irq = set_irq,
+                     .timer_arm = timer_arm, .clock = clk, .codec_read = cread, .codec_write = cwrite,
+                     .log = logmsg };
     if (adc_tone)
         h.codec_adc = adc_gen;
     v2_chip_t *c = v2_create(&h);

@@ -116,6 +116,9 @@
 
 #define IRQ_PCMOUT     0x00000020 /* DMA page completed (interrupt-enabled channel) */
 #define IRQ_TIMER      0x00001000
+/* Timer period width: bit 16 counts (0x10064 fired after 65,636 samples),
+   bit 20 does not (0x100064 fired after 100); bits 17-19 untested. */
+#define TIMER_MASK     0x0001ffffu
 #define IRQ_ALWAYS     0x00004000 /* set in every read during operation; meaning unknown */
 
 #define EQ_BASE        0x2b000
@@ -171,6 +174,7 @@ typedef struct v2_dma_t {
     uint8_t  touched; /* driver has started it since reset */
     uint8_t  stopped; /* stopped by the driver, FIFO playing out */
     uint32_t pos;     /* byte offset in the current page */
+    uint32_t org;     /* where in the page the stream entered it (fetch bursts count from here) */
     uint8_t  fifo[FIFO_LEN];
     uint32_t frd, fn;
     float    frame[FRAME_RING][4]; /* recent frames, shared by the routes reading them */
@@ -259,10 +263,12 @@ struct v2_chip_t {
     int      timer_fired;
     uint32_t timer_last;
     uint32_t timer_t0;
+#ifdef ENABLE_VORTEX2_LOG
     uint32_t timer_missed;
     uint32_t n_fired, n_acked, n_irq_raise, n_zero_timer;
     double   lr[4][3]; /* stereo diagnostics: sum LL, RR, LR at A3D out, canceller out, EQ out, output */
     uint32_t status_frames;
+#endif
 
     v2_dma_t adb[NR_ADBDMA];
     v2_dma_t wt[NR_WTDMA];
@@ -283,13 +289,17 @@ struct v2_chip_t {
     int16_t  src_owner[NR_SRC]; /* source each converter last converted */
     float    adc[2][B];         /* codec ADC input for this block */
     int      adc_done;
+#ifdef ENABLE_VORTEX2_LOG
     uint8_t  a3d_used[NR_A3D];
     uint32_t graph_hash;
+#endif
     uint32_t glide_frames; /* sample count for the 64-sample glide tick */
     uint8_t  mix_sign[NR_MIXOUT * 32 + NR_MIXOUT]; /* sign of each gain's last sample */
     uint8_t  mix_ran[NR_MIXOUT];
+#ifdef ENABLE_VORTEX2_LOG
     uint32_t log_clk_last; /* log clock: last 32-bit reading, and the wraps so far */
     uint64_t log_clk_wraps;
+#endif
     uint32_t wt_routed[2]; /* voices whose own ADB source is routed somewhere */
     uint32_t wt_aacc[2];   /* attack- and mute-ramp phase accumulators, per bank */
     uint32_t wt_macc[2];
@@ -300,7 +310,9 @@ struct v2_chip_t {
 
     int     eq_dirty;
     v2_eq_t eq;
+#ifdef ENABLE_VORTEX2_LOG
     char    eq_logged[512];
+#endif
 
     /* per-block evaluation */
     float   sbuf[256][B];
@@ -316,6 +328,10 @@ struct v2_chip_t {
     float   eq_out[2][B];
 
     uint32_t dbg;
+
+    /* Light mode (v2_set_light): the chip does its bookkeeping but skips the
+       arithmetic on samples. */
+    int light;
 };
 
 /* ------------------------------------------------------------------ */
@@ -326,6 +342,7 @@ struct v2_chip_t {
 #define LO16(w) ((int16_t) ((w) & 0xffff))
 #define HI16(w) ((int16_t) ((w) >> 16))
 
+#ifdef ENABLE_VORTEX2_LOG
 /* Append to a log line, stopping at the end of the buffer (snprintf
    returns the length it wanted, which may be more than fitted). */
 static int
@@ -357,6 +374,7 @@ v2_log(v2_chip_t *c, const char *fmt, ...)
     va_end(ap);
     c->host.log(c->host.priv, buf);
 }
+#endif
 
 static inline float
 clampf(float v, float lo, float hi)
@@ -516,7 +534,9 @@ init_tables(void)
 /* Interrupts                                                          */
 /* ------------------------------------------------------------------ */
 
+#ifdef ENABLE_VORTEX2_LOG
 static double v2_now(v2_chip_t *c);
+#endif
 
 static void
 update_irq(v2_chip_t *c)
@@ -525,8 +545,10 @@ update_irq(v2_chip_t *c)
 
     if (level != c->irq_level) {
         c->irq_level = level;
+#ifdef ENABLE_VORTEX2_LOG
         if (level)
             c->n_irq_raise++;
+#endif
         if (c->host.set_irq)
             c->host.set_irq(c->host.priv, level);
     }
@@ -552,6 +574,7 @@ v2_ext_irq(v2_chip_t *c, uint32_t bits, int set)
 void
 v2_timer_expired(v2_chip_t *c)
 {
+#ifdef ENABLE_VORTEX2_LOG
     if (c->timer_fired) {
         if (++c->timer_missed == 50)
             v2_log(c, "Vortex2: [%9.3f] timer interrupts not being serviced (IRQ_CTRL %08x CTRL %08x)\n",
@@ -559,6 +582,7 @@ v2_timer_expired(v2_chip_t *c)
     } else
         c->timer_missed = 0;
     c->n_fired++;
+#endif
     c->timer_fired = 1;
     raise_irq(c, IRQ_TIMER);
 }
@@ -606,12 +630,45 @@ dma_fmt(v2_chip_t *c, const v2_dma_t *d)
     return (R(dma_ctrl(d)) >> 14) & 0xf;
 }
 
+/* The DMA format field (control bits 17-14), read on a real card with a
+   byte ramp (dmaprobe formats, 2026-12-21): 1 and 5 unsigned 8-bit, 2 mu-law,
+   3 and 7 A-law, 8, 10, 12 and 14 signed 16-bit little-endian, 9 and 13
+   signed 16-bit big-endian. Codes 0, 4, 6, 11 and 15 gave a non-linear
+   decode that no driver is known to use; they stay 16-bit little-endian. */
+enum { DFMT_S16LE,
+       DFMT_S16BE,
+       DFMT_U8,
+       DFMT_ULAW,
+       DFMT_ALAW };
+
+static inline int
+dma_kind(int fmt)
+{
+    switch (fmt) {
+        case 1:
+        case 5:
+            return DFMT_U8;
+        case 2:
+            return DFMT_ULAW;
+        case 3:
+        case 7:
+            return DFMT_ALAW;
+        case 9:
+        case 13:
+            return DFMT_S16BE;
+        default:
+            return DFMT_S16LE;
+    }
+}
+
 static inline int
 dma_bps(int fmt)
 {
-    return (fmt == 1 || fmt == 2 || fmt == 3) ? 1 : 2;
+    int k = dma_kind(fmt);
+    return (k == DFMT_U8 || k == DFMT_ULAW || k == DFMT_ALAW) ? 1 : 2;
 }
 
+#ifdef ENABLE_VORTEX2_LOG
 static double
 v2_now(v2_chip_t *c)
 {
@@ -636,12 +693,14 @@ dma_log_state(v2_chip_t *c, v2_dma_t *d, const char *what)
     v2_log(c, "Vortex2: [%9.3f] ADB DMA %2d %s, page %d pos %03x, cfg %08x %08x, ctrl %08x\n",
            v2_now(c), d->ch, what, d->page, d->pos, R(dma_cfg(d)), R(dma_cfg(d) + 4), R(dma_ctrl(d)));
 }
+#endif
 
 static void
 dma_enter_page(v2_chip_t *c, v2_dma_t *d, int page)
 {
     d->page  = page & 3;
     d->pos   = 0;
+    d->org   = 0;
     d->state = DMA_RUN;
 }
 
@@ -656,7 +715,9 @@ dma_page_end(v2_chip_t *c, v2_dma_t *d)
         dma_enter_page(c, d, nib & 3);
     else {
         d->state = DMA_END;
+#ifdef ENABLE_VORTEX2_LOG
         dma_log_state(c, d, "ended (page without carry-on)");
+#endif
         /* The card drops the FIFO's run bits when a stream ends (seen as
            0x42070 -> 0x2680 in the DOS Sound Blaster trace). */
         R(dma_fifo(d)) &= ~(FIFO_VALID | FIFO_U1);
@@ -691,9 +752,12 @@ dma_begin(v2_chip_t *c, v2_dma_t *d, int cont)
     }
     d->page  = (R(dma_start(d)) >> ((15 - (d->ch & 15)) * 2)) & 3;
     d->pos   = R(dma_ctrl(d)) & 0xfff;
+    d->org     = d->pos;
     d->state = DMA_RUN;
     d->stopped = 0;
+#ifdef ENABLE_VORTEX2_LOG
     dma_log_state(c, d, "started");
+#endif
 }
 
 /* Pull bytes from guest memory into the FIFO until it holds `need`. */
@@ -714,7 +778,9 @@ dma_fill(v2_chip_t *c, v2_dma_t *d, uint32_t need)
                 return;
             R(dma_fifo(d)) |= FIFO_VALID | FIFO_U1;
             dma_enter_page(c, d, nib & 3);
+#ifdef ENABLE_VORTEX2_LOG
             dma_log_state(c, d, "resumed after late carry-on");
+#endif
             continue;
         }
         if (d->state != DMA_RUN)
@@ -733,7 +799,23 @@ dma_fill(v2_chip_t *c, v2_dma_t *d, uint32_t need)
             n = need - d->fn; /* fetch what was asked for, like the card */
         if (n == 0)
             return;
-        c->host.mem_read(c->host.priv, R(dma_base(d) + d->page * 4) + d->pos, tmp, n);
+        /* The card fetches in 64-byte bursts counted from where the stream
+           entered the page, and forms each burst's address from the page's
+           4 KB block plus the low 12 bits of (page base + burst offset);
+           within a burst the address counts on normally. So a burst that
+           starts at or past a 4 KB boundary wraps to the start of the
+           page's own block, while one that straddles it crosses. Every
+           stream and wavetable channel does this (dmaprobe on a real card,
+           2026-12-21: 292 page starts, 64 bytes the only burst size that
+           fits; the Windows 9x driver splits its pages at 4 KB boundaries,
+           so it never meets it). */
+        uint32_t base = R(dma_base(d) + d->page * 4);
+        uint32_t org  = (d->pos >= d->org) ? d->org : 0;
+        uint32_t bst  = org + ((d->pos - org) & ~63u);
+        if (n > bst + 64 - d->pos)
+            n = bst + 64 - d->pos;
+        uint32_t addr = ((base & ~0xfffu) | ((base + bst) & 0xfffu)) + (d->pos - bst);
+        c->host.mem_read(c->host.priv, addr, tmp, n);
         for (uint32_t i = 0; i < n; i++)
             d->fifo[(d->frd + d->fn + i) & (FIFO_LEN - 1)] = tmp[i];
         d->fn += n;
@@ -812,18 +894,19 @@ dma_next_frame(v2_chip_t *c, v2_dma_t *d, int nch)
         d->frame_no++;
         return;
     }
+    int kind = dma_kind(fmt);
     for (int i = 0; i < nch; i++) {
         float v;
-        if (fmt == 1)
+        if (kind == DFMT_U8)
             v = ((float) fifo_pop(d) - 128.0f) / 128.0f;
-        else if (fmt == 2)
-            v = alaw_dec(fifo_pop(d));
-        else if (fmt == 3)
+        else if (kind == DFMT_ULAW)
             v = ulaw_dec(fifo_pop(d));
+        else if (kind == DFMT_ALAW)
+            v = alaw_dec(fifo_pop(d));
         else {
-            uint8_t lo = fifo_pop(d);
-            uint8_t hi = fifo_pop(d);
-            v          = (float) (int16_t) (lo | (hi << 8)) / 32768.0f;
+            uint8_t b0 = fifo_pop(d);
+            uint8_t b1 = fifo_pop(d);
+            v          = (float) (int16_t) (kind == DFMT_S16BE ? (b1 | (b0 << 8)) : (b0 | (b1 << 8))) / 32768.0f;
         }
         fr[i] = v;
     }
@@ -1000,6 +1083,7 @@ fifo_ctrl_write(v2_chip_t *c, v2_dma_t *d, uint32_t old, uint32_t val)
 /* Routing graph                                                       */
 /* ------------------------------------------------------------------ */
 
+#ifdef ENABLE_VORTEX2_LOG
 /* Diagnostics: the routing table (source > sink, ADB addresses in hex)
    and every enabled mixer input with its volume byte, logged when either
    changes. */
@@ -1010,6 +1094,8 @@ graph_dump(v2_chip_t *c)
     int      n = 0;
     uint32_t h = 2166136261u;
 
+    if (!c->host.log)
+        return;
     n = v2_cat(line, sizeof(line), n, "Vortex2: routes:");
     for (int r = 0; r < c->nroutes && n < (int) sizeof(line) - 16; r++) {
         n = v2_cat(line, sizeof(line), n, " %02x>%02x", c->route[r].src, c->route[r].sink);
@@ -1033,9 +1119,9 @@ graph_dump(v2_chip_t *c)
         return;
     c->graph_hash = h;
     v2_cat(line, sizeof(line), n, "\n");
-    if (c->host.log)
-        c->host.log(c->host.priv, line);
+    c->host.log(c->host.priv, line);
 }
+#endif
 
 static void
 graph_rebuild(v2_chip_t *c)
@@ -1089,8 +1175,10 @@ graph_rebuild(v2_chip_t *c)
         else if (src >= AS_WT1 && src < AS_WT1 + 32)
             c->wt_routed[1] |= 1u << (src - AS_WT1);
     }
+#ifdef ENABLE_VORTEX2_LOG
     v2_log(c, "Vortex2: routing rebuilt, %d routes (ADB_SR %06x)\n", c->nroutes, sr);
     graph_dump(c);
+#endif
 }
 
 /* ------------------------------------------------------------------ */
@@ -1176,6 +1264,13 @@ mix_pull(v2_chip_t *c, int m)
     for (int i = 0; i < NR_MIXIN; i++) {
         if (!(R(MIX_ENIN + ((m << 3) + (i >> 2)) * 4) & (1u << (i & 3))))
             continue;
+        if (c->light) {
+            for (int k = 0; k < c->sink_n[AK_MIXIN + i]; k++) {
+                v2_route_t *rt = &c->route[c->sink_r[AK_MIXIN + i][k]];
+                (void) dma_take(c, &c->adb[rt->src], rt->idx, c->dma_nroutes[rt->src], &rt->cnt);
+            }
+            continue;
+        }
         uint32_t a_cur = MIX_INVOL_B + ((m << 5) + i) * 4;
         uint8_t  tb    = R(MIX_INVOL_A + ((m << 5) + i) * 4) & 0xff;
         if (!((c->ro[(a_cur >> 2) >> 3] >> ((a_cur >> 2) & 7)) & 1))
@@ -1188,6 +1283,8 @@ mix_pull(v2_chip_t *c, int m)
         }
         acc += floorf(g * in * 32768.0f) * (1.0f / 32768.0f);
     }
+    if (c->light)
+        return 0.0f;
     uint32_t a_cur = MIX_VOL_B + m * 4;
     if (!((c->ro[(a_cur >> 2) >> 3] >> ((a_cur >> 2) & 7)) & 1))
         R(a_cur) = (R(a_cur) & ~0xffu) | (R(MIX_VOL_A + m * 4) & 0xff);
@@ -1258,6 +1355,20 @@ src_run(v2_chip_t *c, int s, float *out)
         return;
     }
     c->dbg |= 4;
+    if (c->light) {
+        for (int n = 0; n < B; n++) {
+            st->phase += step;
+            while (st->phase >= 1.0) {
+                st->phase -= 1.0;
+                if (dr)
+                    (void) dma_take(c, d, dr->idx, c->dma_nroutes[dr->src], &st->nin);
+                else
+                    (void) mix_pull(c, pm);
+            }
+        }
+        memset(out, 0, sizeof(float) * B);
+        return;
+    }
     for (int n = 0; n < B; n++) {
         st->phase += step;
         while (st->phase >= 1.0) {
@@ -1290,13 +1401,15 @@ src_run(v2_chip_t *c, int s, float *out)
    output to the 16-bit step.
 
    A current gain takes its target's value, in one step, at the next
-   zero crossing of the signal it scales (the chip keeps the previous
-   sample's sign beside each current gain; there is no ramp, so a driver
-   that wants one writes the targets in small steps). Here a sample of
-   exactly zero also counts as a crossing, so that a silent input does
-   not hold its old gain for ever, and gains nothing listens to (input
-   disabled, or the mixer's output unrouted) follow their targets at
-   once. */
+   change of sign of the signal it scales, in either direction; there is
+   no ramp, so a driver that wants one writes the targets in small steps.
+   Measured on a real card (edgeprobe gain, 2026-12-21): a constant that
+   never changes sign keeps the old gain, input and output gains alike; a
+   sample of exactly 0 counts as positive, so + to 0 is not a crossing;
+   the chip keeps the last sign in bit 8 of the current-gain word; a write
+   to the current word takes effect at once and is replaced by the target
+   at the next crossing. Gains nothing listens to (input disabled, or the
+   mixer's output unrouted) follow their targets at once (not measured). */
 static inline int
 mix_cross(v2_chip_t *c, int idx, const float *x)
 {
@@ -1304,7 +1417,7 @@ mix_cross(v2_chip_t *c, int idx, const float *x)
 
     for (int n = 0; n < B; n++) {
         int s = x[n] < 0.0f;
-        if ((s != sg || x[n] == 0.0f) && n0 == B)
+        if (s != sg && n0 == B)
             n0 = n;
         sg = s;
     }
@@ -1337,6 +1450,12 @@ mix_run(v2_chip_t *c, int m, float *out)
     for (int i = 0; i < NR_MIXIN; i++) {
         if (!(R(MIX_ENIN + ((m << 3) + (i >> 2)) * 4) & (1u << (i & 3))))
             continue;
+        if (c->light) {
+            /* Pull the input; an unrouted input has nothing to pull. */
+            if (c->sink_n[AK_MIXIN + i])
+                (void) gather(c, AK_MIXIN + i);
+            continue;
+        }
         uint32_t a_cur = MIX_INVOL_B + ((m << 5) + i) * 4;
         uint8_t  cb    = R(a_cur) & 0xff, tb = R(MIX_INVOL_A + ((m << 5) + i) * 4) & 0xff;
         int      fixed = (c->ro[(a_cur >> 2) >> 3] >> ((a_cur >> 2) & 7)) & 1;
@@ -1365,6 +1484,8 @@ mix_run(v2_chip_t *c, int m, float *out)
         if (n0 < B)
             R(a_cur) = (R(a_cur) & ~0xffu) | tb;
     }
+    if (c->light)
+        return;
     uint32_t a_cur = MIX_VOL_B + m * 4;
     uint8_t  ob = R(a_cur) & 0xff, tb = R(MIX_VOL_A + m * 4) & 0xff;
     int      n0 = mix_cross(c, 512 + m, out);
@@ -1673,6 +1794,16 @@ wt_bank_run(v2_chip_t *c, int bank)
            and its state and ramps (above) are applied per sample, below. */
         float    ge[B];
         wt_gain_run(c, bank, lv, ge);
+        if (c->light) {
+            for (int n = 0; n < B; n++) {
+                w->phase += step;
+                while (w->phase >= 1.0) {
+                    w->phase -= 1.0;
+                    (void) dma_take(c, d, 0, 1, &w->nin);
+                }
+            }
+            continue;
+        }
         p0            = R(bb + WT_PARM + lv * 0x10);
         float    gl   = wt_gain_tab[p3 >> 24];
         int      f    = (p0 >> 24) & 0xff;
@@ -1865,7 +1996,9 @@ a3d_slot_run(v2_chip_t *c, int s, float *outl, float *outr)
         a->settled = 0;
         c->a3d_tgt_dirty[s] = 0;
     }
+#ifdef ENABLE_VORTEX2_LOG
     c->a3d_used[s] = 1;
+#endif
     c->a3d_cur_dirty[s] = 0;
 
     /* Glide current values toward the targets. Once nothing moves, the
@@ -2025,7 +2158,15 @@ a3d_run(v2_chip_t *c)
             continue;
         }
         c->a3d[s].active = 1;
+        if (c->light) {
+            (void) gather(c, AK_A3DIN + s);
+            continue;
+        }
         a3d_slot_run(c, s, c->a3d_out[(s >> 2) * 2], c->a3d_out[(s >> 2) * 2 + 1]);
+    }
+    if (c->light) {
+        c->a3d_done = 1;
+        return;
     }
     /* Each slice's outputs saturate at 16 bits and are then halved
        (a3dprobe on a real SQ2500, 2026-11-17: with one source set up as the
@@ -2147,9 +2288,15 @@ xt_run(v2_chip_t *c)
                 continue;
             const float *g  = gather(c, sink);
             float        gk = x->gin[s * 5 + k];
-            for (int n = 0; n < B; n++)
-                in[s][n] += g[n] * gk;
+            if (!c->light)
+                for (int n = 0; n < B; n++)
+                    in[s][n] += g[n] * gk;
         }
+    }
+    if (c->light) {
+        memset(c->xt_out, 0, sizeof(c->xt_out));
+        c->xt_done = 1;
+        return;
     }
     for (int n = 0; n < B; n++) {
         float e[2], d[2];
@@ -2189,6 +2336,7 @@ eq_load(v2_chip_t *c)
         c->eq.bypass[s] = LO16(R(s ? EQ_BYPASS_R : EQ_BYPASS_L)) / 32768.0f;
     }
     c->eq_dirty = 0;
+#ifdef ENABLE_VORTEX2_LOG
     if (c->host.log) {
         /* the band gain may live at +0x28 (target) as well as +0x2c */
         char line[512];
@@ -2203,11 +2351,19 @@ eq_load(v2_chip_t *c)
             c->host.log(c->host.priv, line);
         }
     }
+#endif
 }
 
 static void
 eq_run(v2_chip_t *c)
 {
+    if (c->light) {
+        (void) gather(c, AK_EQIN + 0);
+        (void) gather(c, AK_EQIN + 1);
+        memset(c->eq_out, 0, sizeof(c->eq_out));
+        c->eq_done = 1;
+        return;
+    }
     if (c->eq_dirty)
         eq_load(c);
     for (int s = 0; s < 2; s++) {
@@ -2341,7 +2497,10 @@ v2_run_block(v2_chip_t *c, float *out)
     c->wt_done[0] = c->wt_done[1] = 0;
     c->a3d_done = c->xt_done = c->eq_done = c->adc_done = 0;
     c->glide_frames += B;
-    mix_ramp(c);
+    if (c->light)
+        memset(c->mix_ran, 0, sizeof(c->mix_ran));
+    else
+        mix_ramp(c);
 
     /* A mixer that runs at a stream's rate ahead of a converter (see
        src_pulled_mixer) is run only by that converter: its inputs and the
@@ -2383,6 +2542,7 @@ v2_run_block(v2_chip_t *c, float *out)
     for (int bank = 0; bank < 2; bank++)
         if (!c->wt_done[bank])
             wt_bank_run(c, bank);
+#ifdef ENABLE_VORTEX2_LOG
     /* Stereo diagnostics: how alike left and right are at each stage. */
     {
         const float *sl[4] = { NULL, c->xt_done ? c->xt_out[0] : NULL, c->eq_done ? c->eq_out[0] : NULL, fl };
@@ -2470,6 +2630,7 @@ v2_run_block(v2_chip_t *c, float *out)
         c->status_frames = 0;
         c->n_fired = c->n_acked = c->n_irq_raise = 0;
     }
+#endif
 
     /* Playback DMA channels with no consumer at all still drain. That
        includes a finished stream whose routes the driver removed before
@@ -2527,6 +2688,67 @@ v2_capture_active(v2_chip_t *c)
     return 0;
 }
 
+void
+v2_set_light(v2_chip_t *c, int light)
+{
+    c->light = light;
+}
+
+int
+v2_needs_full(v2_chip_t *c)
+{
+    if (c->graph_dirty)
+        graph_rebuild(c);
+    /* The condition under which capture_run() records. */
+    for (int ch = 0; ch < NR_ADBDMA; ch++) {
+        v2_dma_t *d = &c->adb[ch];
+        if (c->sink_n[ch] && d->state != DMA_IDLE && d->state != DMA_END && !(R(dma_ctrl(d)) & 0x2000))
+            return 1;
+    }
+    return 0;
+}
+
+int
+v2_reg_computed(uint32_t addr)
+{
+    addr &= (V2_REG_SIZE - 4);
+    /* A3D current values (glides) and current mixer gains (zero crossings) */
+    return (addr >= A3D_BASE && addr < A3D_END) || (addr >= MIX_INVOL_B && addr < MIX_INVOL_A);
+}
+
+void
+v2_copy_state(v2_chip_t *dst, const v2_chip_t *src)
+{
+    const v2_host_t host        = dst->host;
+    const uint32_t  irq_src     = dst->irq_src;
+    const int       irq_level   = dst->irq_level;
+    const int       timer_fired = dst->timer_fired;
+    const uint32_t  timer_last  = dst->timer_last;
+    const uint32_t  timer_t0    = dst->timer_t0;
+    const uint32_t  last_bus    = dst->last_bus;
+    const int       light       = dst->light;
+    /* The reply to a codec read command comes from the host's codec too. */
+    const uint32_t codec_io = dst->regs[CODEC_IO >> 2];
+
+    memcpy(dst, src, sizeof(v2_chip_t));
+    dst->host        = host;
+    dst->irq_src     = irq_src;
+    dst->irq_level   = irq_level;
+    dst->timer_fired = timer_fired;
+    dst->timer_last  = timer_last;
+    dst->timer_t0    = timer_t0;
+    dst->last_bus    = last_bus;
+    dst->light       = light;
+
+    dst->regs[CODEC_IO >> 2] = codec_io;
+}
+
+void
+v2_set_last_bus(v2_chip_t *c, uint32_t v)
+{
+    c->last_bus = v;
+}
+
 uint32_t
 v2_debug_flags(v2_chip_t *c)
 {
@@ -2559,15 +2781,20 @@ v2_read(v2_chip_t *c, uint32_t addr)
             break;
         case SMP_TIMER:
             /* bit 31: timer has fired; the read acknowledges it */
-            /* bits 15-0: samples left in the current period */
+            /* bits 15-0: samples left in the current period, counting
+               down and reloading (edgeprobe timer, 2026-12-21: 0x7d0 two
+               samples after writing 2000; after a firing it reloads and the
+               timer fires again every period without a rewrite) */
             v = (c->timer_fired ? 0x80000000u : 0);
-            if ((c->timer_last & 0xffff) && c->host.clock) {
-                uint32_t n  = c->timer_last & 0xffff;
+            if ((c->timer_last & TIMER_MASK) && c->host.clock) {
+                uint32_t n  = c->timer_last & TIMER_MASK;
                 uint32_t el = ((c->host.clock(c->host.priv) - c->timer_t0) >> 8) % n;
-                v |= n - el;
+                v |= (n - el) & 0xffff;
             }
             c->timer_fired = 0;
+#ifdef ENABLE_VORTEX2_LOG
             c->n_acked++;
+#endif
             c->irq_src &= ~IRQ_TIMER;
             update_irq(c);
             break;
@@ -2711,15 +2938,20 @@ v2_write(v2_chip_t *c, uint32_t addr, uint32_t val)
             }
             break;
         case SMP_TIMER:
-            if (!(val & 0xffff) && (c->timer_last & 0xffff)) {
+            if (!(val & TIMER_MASK) && (c->timer_last & TIMER_MASK)) {
                 /* The driver computes the next period as "deadline minus
                    now" and writes 0 when the deadline has already passed.
                    A real card then fires at once: in a Half-Life session
                    (A3D) all 21,510 zero writes were followed by a fired
-                   timer about 0.13 ms later, before the next write. */
+                   timer about 0.13 ms later, before the next write, and
+                   written directly a 0 fired at the next sample tick
+                   (edgeprobe timer, 2026-12-21). What period follows is not
+                   known; a 0 with no period running stays off. */
+#ifdef ENABLE_VORTEX2_LOG
                 if (c->n_zero_timer++ < 20)
                     v2_log(c, "Vortex2: [%9.3f] driver wrote 0 to the sample timer; firing at once\n", v2_now(c));
-                val = (val & ~0xffffu) | 1;
+#endif
+                val = (val & ~TIMER_MASK) | 1;
             }
             c->timer_last  = val;
             c->timer_t0    = c->host.clock ? c->host.clock(c->host.priv) : 0;
@@ -2727,11 +2959,14 @@ v2_write(v2_chip_t *c, uint32_t addr, uint32_t val)
             c->irq_src &= ~IRQ_TIMER;
             update_irq(c);
             if (c->host.timer_arm)
-                c->host.timer_arm(c->host.priv, val & 0xffff);
+                c->host.timer_arm(c->host.priv, val & TIMER_MASK);
             break;
         case IRQ_SOURCE:
+            /* Writing a bit clears it (the page interrupt 0x20 and 0x8 on a
+               real card), except the timer's, which only a read of the
+               timer word acknowledges (edgeprobe, 2026-12-21). */
             R(addr) = old;
-            c->irq_src &= ~val;
+            c->irq_src &= ~(val & ~IRQ_TIMER);
             update_irq(c);
             break;
         case IRQ_CTRL:
