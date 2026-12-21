@@ -18,6 +18,14 @@ show it; this programs the channels directly.
         before a 4 KB boundary; then 24-28 with the same pages aligned (no crossing). Stereo:
         25-28 with pages starting 128 and 130 bytes before the boundary (the second puts the
         boundary in the middle of a frame), read one side at a time. About 1 minute.
+  sudo ./dmaprobe.py starts [--ch 25,3] [--out FILE.npz] [--log FILE]
+        where exactly the wrap happens: 1 KB pages starting 2, 4, ... 256 bytes before the
+        boundary (mono), and a few starts in stereo, on channels 25 and 3. For each, the address
+        where the wrap took effect, against the guess from the first run: the chip fetches in
+        bursts of B bytes counted from the page start, and a burst that starts past the boundary
+        has its address taken within the page's own 4 KB block (B = 64 fitted run 1). The summary
+        lists, for B = 16, 32, 64, 128 and 256, how many starts that rule predicts exactly.
+        About 1 minute.
   sudo ./dmaprobe.py clear      stop the channels, undo the routes, turn bus mastering off
 
 How it reads: every 16-bit word in the buffer holds its own address ((offset >> 1) + 1, and in
@@ -119,10 +127,10 @@ def bus_master(on, log):
     log(event='pci_command', before=hex(cmd), after=hex(back))
 
 
-def pages_for(off, aligned=False):
+def pages_for(off, aligned=False, size=0x200):
     """four 512-byte pages, page k in blocks 2k/2k+1: starting `off` bytes before the boundary
     between them, or (aligned) at the start of block 2k+1"""
-    return [(0x1000 * (2 * k + 1) if aligned else 0x1000 * (2 * k + 1) - off) for k in range(4)], 0x200
+    return [(0x1000 * (2 * k + 1) if aligned else 0x1000 * (2 * k + 1) - off) for k in range(4)], size
 
 
 def dma_start(bar, log, ch, offs, size, stereo):
@@ -189,8 +197,19 @@ def analyse(r, offs, size, stereo, side):
                 jumps=sorted(deltas.items(), key=lambda x: -x[1])[:8], **kinds)
 
 
-def one(bar, log, quiet, dma, ch, off, aligned, stereo, side, rows, names):
-    offs, size = pages_for(off, aligned)
+def wrap_points(r, stereo):
+    """addresses (offset from the 4 KB boundary) where a 4096-byte jump back took effect"""
+    step = 4 if stereo else 2
+    addrs = [(abs(v) - 1) * 2 for v in [v for v in r if v][2:]]
+    pts = []
+    for a, b in zip(addrs, addrs[1:]):
+        if b == a + step - 0x1000:
+            pts.append(((a + step) & 0xfff) if (a + step) & 0xfff < 0x800 else ((a + step) & 0xfff) - 0x1000)
+    return sorted(set(pts))
+
+
+def one(bar, log, quiet, dma, ch, off, aligned, stereo, side, rows, names, size=0x200):
+    offs, size = pages_for(off, aligned, size)
     dma.fill(stereo_base=offs[0] if stereo else None)
     sp.setup(bar, quiet, 0, 13, 0x4000, pattern=[0] * 64)
     sp.w(bar, quiet, sp.FIFO_VDB_CHANNEL_PC + 4 * sp.FIFO_IN, 0, 'fifo 0 off (not used here)')
@@ -212,6 +231,7 @@ def one(bar, log, quiet, dma, ch, off, aligned, stereo, side, rows, names):
     sp.clear(bar, quiet)
     name = f'ch {ch}, {"stereo" if stereo else "mono"}, ' + ('aligned' if aligned else f'{off} bytes before 4K') + (f', {side}' if stereo else '')
     res = analyse(r, offs, size, stereo, side)
+    res['wrap_at'] = wrap_points(r, stereo)
     log(event='wrap', case=name, ch=ch, missed=missed, stat_before=hex(st0), stat_after=hex(st1), fifo_pc=hex(pc1), **res)
     rows.append((r + [0] * 1600)[:1600]); names.append(name)
     return res
@@ -219,7 +239,7 @@ def one(bar, log, quiet, dma, ch, off, aligned, stereo, side, rows, names):
 
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else ''
-    if cmd not in ('check', 'wrap', 'clear'):
+    if cmd not in ('check', 'wrap', 'starts', 'clear'):
         sys.exit(__doc__)
     if sp.vm_running():
         sys.exit('a QEMU process is running; stop the VM first (this needs the card idle)')
@@ -243,7 +263,25 @@ def main():
     import numpy as np
     rows, names = [], []
     try:
-        if cmd == 'check':
+        if cmd == 'starts':
+            chans = [int(x) for x in sp.arg('--ch', '25,3', str).split(',')]
+            fits = {B: 0 for B in (16, 32, 64, 128, 256)}
+            table, total = [], 0
+            cases = [(o, False, None) for o in range(2, 258, 2)] + \
+                    [(o, True, sd) for o in (0x40, 0x42, 0x44, 0x46, 0x7c, 0x7e, 0x80, 0x82, 0xc4) for sd in ('left', 'right')]
+            for ch in chans:
+                for off, stereo, side in cases:
+                    res = one(bar, log, quiet, dma, ch, off, False, stereo, side, rows, names, size=0x400)
+                    got = res['wrap_at']
+                    table.append((ch, off, 'stereo ' + side if stereo else 'mono', got))
+                    total += 1
+                    for B in fits:
+                        pred = -(-off // B) * B - off           # first burst start at or past the boundary
+                        if got == [pred + (2 if side == 'right' else 0)]:
+                            fits[B] += 1
+            log(event='summary_starts', cases=total, exact_fits_by_burst=fits,
+                table=[f'ch {c} {kind} start {o} before: wraps at {g}' for c, o, kind, g in table])
+        elif cmd == 'check':
             res = one(bar, log, log, dma, 25, 0, True, False, None, rows, names)
             ok = res.get('samples', 0) > 100 and res.get('other', 1) == 0
             log(event='check', ok=ok, note='DMA plays the host buffer' if ok else 'no clean playback: see the wrap line above')
