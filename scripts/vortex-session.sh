@@ -35,6 +35,15 @@
 #                emulated Voodoo3 (needs a QEMU built with the QEmu-3Dfx-Voodoo-3-Port
 #                device, set with QEMU=) [cirrus]
 #   V3ROM        Voodoo3 3000 video BIOS for VGA=voodoo3 [~/roms/3k12sd.rom]
+#   TRACE=0      no register trace: the card's registers are mapped straight into the
+#                guest (near native speed); for installs and listening tests [1]
+#   MEM          guest memory in MB [256]
+#   CPU          QEMU CPU model [pentium3]
+#   BOOT_CD=1    boot from EXTRA_CD (for installing an OS) [off]
+#   TABLET=1     USB tablet for the mouse (absolute pointer; Windows 2000/XP) [off]
+#   KD=PORT      guest COM1 as a TCP server on 127.0.0.1:PORT, for WinDbg kernel
+#                debugging of an NT guest [off]
+# xp-session.sh sets these for the Windows XP VM.
 
 set -u
 
@@ -56,6 +65,12 @@ fi
 PERSIST=${PERSIST:-0}
 VGA=${VGA:-cirrus}
 V3ROM=${V3ROM:-$HOME/roms/3k12sd.rom}
+TRACE=${TRACE:-1}
+MEM=${MEM:-256}
+CPU=${CPU:-pentium3}
+BOOT_CD=${BOOT_CD:-0}
+TABLET=${TABLET:-0}
+KD=${KD:-}
 CURRENT_LINK="$TRACES/current"
 
 die()  { echo "ERROR: $*" >&2; exit 1; }
@@ -187,7 +202,7 @@ preflight() {
     local drv=""
     [ -e "/sys/bus/pci/devices/$HOSTDEV/driver" ] && drv=$(basename "$(readlink -f "/sys/bus/pci/devices/$HOSTDEV/driver")")
     [ "$drv" = vfio-pci ] || die "$HOSTDEV is bound to '${drv:-nothing}', not vfio-pci (sudo driverctl set-override $HOSTDEV vfio-pci)"
-    [ -z "$EXTRA_CD" ] || [ -f "$EXTRA_CD" ] || die "EXTRA_CD not found: $EXTRA_CD"
+    [ -z "$EXTRA_CD" ] || [ -e "$EXTRA_CD" ] || die "EXTRA_CD not found: $EXTRA_CD"
     case "$VGA" in
         cirrus|std) ;;
         voodoo3) [ -f "$V3ROM" ] || die "Voodoo3 BIOS not found at $V3ROM (set V3ROM=...)"
@@ -217,11 +232,9 @@ cmd_run() {
     sudo rm -f "$TRACES/qmp.sock"
 
     local args=(
-        -machine pc,hpet=off -accel "$ACCEL" -cpu pentium3 -m 256
+        -machine pc,hpet=off -accel "$ACCEL" -cpu "$CPU" -m "$MEM"
         -rtc base=localtime -display sdl -nic none
         -drive "file=$DISK,format=qcow2,if=ide"
-        -device "vfio-pci,host=$HOSTDEV,x-no-mmap=on${NOKVMINTX:+,x-no-kvm-intx=on}"
-        -trace vfio_region_write -trace vfio_region_read
         -msg timestamp=on -D "$dir/qemu-trace.log"
         -monitor stdio
         -qmp "unix:$TRACES/qmp.sock,server=on,wait=off"
@@ -232,6 +245,16 @@ cmd_run() {
     else
         args+=(-vga "$VGA")
     fi
+    if [ "$TRACE" = 1 ]; then
+        # x-no-mmap makes every access to the card trap to QEMU, so it can be traced
+        args+=(-device "vfio-pci,host=$HOSTDEV,x-no-mmap=on${NOKVMINTX:+,x-no-kvm-intx=on}"
+               -trace vfio_region_write -trace vfio_region_read)
+    else
+        args+=(-device "vfio-pci,host=$HOSTDEV${NOKVMINTX:+,x-no-kvm-intx=on}")
+    fi
+    [ "$BOOT_CD" = 1 ] && args+=(-boot d)
+    [ "$TABLET" = 1 ] && args+=(-usb -device usb-tablet)
+    [ -n "$KD" ] && args+=(-serial "tcp:127.0.0.1:$KD,server=on,wait=off")
     [ "$PERSIST" = 1 ] || args+=(-snapshot)
     [ -n "$EXTRA_CD" ] && args+=(-cdrom "$EXTRA_CD")
     [ -n "${EXTRA_DISK:-}" ] && args+=(-drive "file=$EXTRA_DISK,format=raw,if=ide,index=1,snapshot=off")
@@ -323,12 +346,16 @@ print(json.dumps(info["recorder"], indent=2))
 EOF
 
     if [ -n "${EXTRA_DISK:-}" ] && command -v mcopy >/dev/null 2>&1; then
-        if MTOOLS_SKIP_CHECK=1 mcopy -o -i "$EXTRA_DISK@@1M" ::A3DTEST.LOG "$dir/a3dtest.log" 2>/dev/null; then
-            note "copied A3DTEST.LOG from the results disk"
-        fi
+        for f in A3DTEST CHANTEST; do
+            if MTOOLS_SKIP_CHECK=1 mcopy -o -i "$EXTRA_DISK@@1M" ::$f.LOG "$dir/${f,,}.log" 2>/dev/null; then
+                note "copied $f.LOG from the results disk"
+            fi
+        done
     fi
     note "audio levels:"; wav_report "$dir/audio.wav"
-    if [ -f "$PARSER" ]; then
+    if [ "$TRACE" != 1 ]; then
+        note "untraced session (TRACE=0): no timeline"
+    elif [ -f "$PARSER" ]; then
         note "building register timeline"
         python3 -I "$PARSER" timeline "$dir/qemu-trace.log" "$dir/timeline.txt" && \
         python3 -I "$PARSER" summary  "$dir/qemu-trace.log" > "$dir/summary.txt"
@@ -343,5 +370,5 @@ case "${1:-}" in
     test-rec)    shift; cmd_test_rec "$@" ;;
     run)         shift; cmd_run "$@" ;;
     mark)        shift; cmd_mark "$@" ;;
-    *) sed -n '2,30p' "$0" ;;
+    *) sed -n '2,46p' "$0" ;;
 esac
