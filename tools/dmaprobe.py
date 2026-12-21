@@ -40,7 +40,12 @@ show it; this programs the channels directly.
                     plays, mono and stereo: every change, against the output sample.
           fiforam   no playback: DMA fills a FIFO and the FIFO's memory is read back, for stream
                     channel 25 and wavetable channels 0, 32 and 63, with pages 64, 66 and 128 bytes
-                    before a 4 KB boundary: does the wavetable engine wrap too?
+                    before a 4 KB boundary and the control word's start offset putting the first
+                    fetch on the boundary or across it: does the wavetable engine wrap too?
+  Any command: --trigger 0x42061 first writes the FIFO trigger register (0x17000) with the
+        Win98 driver's value (it is left at the card's own value otherwise; run 3: with that, every
+        fetch was a 64-byte burst, where the driver's traces show 18-sample fetches). The old value
+        is logged and put back at the end.
   sudo ./dmaprobe.py clear      stop the channels, undo the routes, turn bus mastering off
 
 How it reads: every 16-bit word in the buffer holds its own address ((offset >> 1) + 1, and in
@@ -436,12 +441,17 @@ def t_status(bar, log, quiet, dma, rows, names, ch=25):
 
 
 def t_fiforam(bar, log, quiet, dma):
+    # run 3: with nothing playing, DMA fetched one 64-byte burst from the page start and stopped,
+    # so a crossing later in the page was never reached. The control word's offset field
+    # (bits 11-0) starts the stream part-way into page 0: with the offset at the page's distance
+    # to the boundary, the first fetch starts on it; 32 bytes less, the first fetch straddles it.
+    cases = [(0x40, 0x40), (0x80, 0x80), (0x42, 0x42), (0x40, 0x20), (0x80, 0x60), (0x40, 0)]
     for wt, ch in ((False, 25), (True, 0), (True, 32), (True, 63)):
         R = regs_for(wt)
-        for off in (0x40, 0x42, 0x80):
+        for off, start in cases:
             offs = [0x1000 * (2 * k + 1) - off for k in range(4)]
             dma.fill()
-            dma_start2(bar, quiet, ch, offs, [0x400] * 4, wt=wt)
+            dma_start2(bar, quiet, ch, offs, [0x400] * 4, wt=wt, ctrl=0x22000 | start)
             time.sleep(0.005)
             words = [bar.rd(R['data'] + 0x100 * ch + 4 * i) for i in range(64)]
             pc, stv = bar.rd(R['pc'] + 4 * ch), bar.rd(R['stat'] + 4 * ch)
@@ -450,7 +460,7 @@ def t_fiforam(bar, log, quiet, dma):
             rel = [(a - (0x1000 - off) if a is not None else None) for a in addrs]   # offset from page 0's start
             jumps = [(i, hex(addrs[i - 1]), hex(addrs[i])) for i in range(1, 64)
                      if addrs[i] is not None and addrs[i - 1] is not None and addrs[i] != addrs[i - 1] + 2]
-            log(event='fiforam', engine='wavetable' if wt else 'stream', ch=ch, start_before_4k=off,
+            log(event='fiforam', engine='wavetable' if wt else 'stream', ch=ch, start_before_4k=off, offset_field=start,
                 fifo_pc=hex(pc), stat=hex(stv), filled=sum(1 for a in addrs if a is not None),
                 words_from_page_start=rel[:64], jumps=jumps,
                 wrapped=any(int(b, 16) == int(a, 16) + 2 - 0x1000 for _, a, b in jumps))
@@ -481,6 +491,11 @@ def main():
         return
     dma = Dma(log)
     bus_master(True, log)
+    TRIG = 0x17000
+    trig_old = bar.rd(TRIG)
+    if '--trigger' in sys.argv:
+        sp.w(bar, log, TRIG, sp.arg('--trigger', 0x42061), 'FIFO trigger (Win98 driver value)')
+    log(event='fifo_trigger', old=hex(trig_old), now=hex(bar.rd(TRIG)))
     import numpy as np
     rows, names = [], []
     try:
@@ -531,6 +546,7 @@ def main():
                     for side in ('left', 'right'):
                         one(bar, log, quiet, dma, ch, off, False, True, side, rows, names)
     finally:
+        bar.wr(TRIG, trig_old)
         bus_master(False, log)
         dma.close()
     path = sp.arg('--out', f'dmaprobe-{cmd}.npz', str)
