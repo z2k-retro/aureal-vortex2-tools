@@ -81,20 +81,23 @@ def timer_trial(bar, n, timeout=None, clear_first=True, watch_after=0, poll_time
     Returns clocks from the write to the first read that saw it (bracketed by the read before)."""
     rd, wr = bar.rd, bar.wr
     if clear_first:
-        wr(IRQ_SOURCE, IRQ_TIMER)
+        rd(SMP_TIMER)               # run 1: reading the timer acknowledges it; writing 0x2a000 does not
     src0 = rd(IRQ_SOURCE)
     a = rd(SMP_TIME); wr(SMP_TIMER, n); b = rd(SMP_TIME)
     if timeout is None:
-        timeout = (n & 0xffff) * 256 / CLK + 0.01
+        timeout = (n & 0xfffff) * 256 / CLK + 0.01
     t_end = time.perf_counter() + timeout
     prev = b
     fired = None
     tv = []
     while time.perf_counter() < t_end:
-        s = rd(IRQ_SOURCE)
-        t = rd(SMP_TIME)
-        if poll_timer:
-            tv.append(((t - a) & 0xffffffff, rd(SMP_TIMER)))
+        if poll_timer:                  # the timer word alone (its read acknowledges)
+            v = rd(SMP_TIMER); t = rd(SMP_TIME)
+            tv.append(((t - a) & 0xffffffff, v))
+            s = IRQ_TIMER if v & 0x80000000 else 0
+        else:
+            s = rd(IRQ_SOURCE)
+            t = rd(SMP_TIME)
         if s & IRQ_TIMER:
             fired = ((prev - a) & 0xffffffff, (t - a) & 0xffffffff, t)
             break
@@ -103,12 +106,12 @@ def timer_trial(bar, n, timeout=None, clear_first=True, watch_after=0, poll_time
              write_phase=a & 0xff, fired=fired is not None)
     if fired:
         r.update(after_lo=fired[0], after_hi=fired[1], fire_phase=fired[2] & 0xff,
-                 excess_lo=fired[0] - (n & 0xffff) * 256, excess_hi=fired[1] - (n & 0xffff) * 256)
+                 excess_lo=fired[0] - (n & 0xfffff) * 256, excess_hi=fired[1] - (n & 0xfffff) * 256)
     if poll_timer:
-        r['timer_reads'] = [(x, hex(v)) for x, v in tv[::max(1, len(tv) // 40)]]
+        r['timer_reads'] = [(x, hex(v)) for x, v in tv[::max(1, len(tv) // 40)]] + [(x, hex(v)) for x, v in tv[-3:]]
     if watch_after:
         # clear the bit and watch for a second firing without a rewrite
-        wr(IRQ_SOURCE, IRQ_TIMER)
+        rd(SMP_TIMER)
         r['src_after_clear'] = hex(rd(IRQ_SOURCE))
         t0 = rd(SMP_TIME); t_end = time.perf_counter() + watch_after
         again = None
@@ -150,14 +153,14 @@ def run_timer(bar, log):
         timer_trial(bar, 20)
         log(event='timer', case='zero after a period', **timer_trial(bar, 0, timeout=0.05))
     # 5. rewritten while pending
-    wr(IRQ_SOURCE, IRQ_TIMER)
+    rd(SMP_TIMER)
     a = rd(SMP_TIME); wr(SMP_TIMER, 2000); time.sleep(0.005)
     log(event='timer', case='2000 then 100 after 5 ms (clocks from the second write)', first_write_ago=(rd(SMP_TIME) - a) & 0xffffffff,
         **timer_trial(bar, 100, clear_first=False))
-    wr(IRQ_SOURCE, IRQ_TIMER)
+    rd(SMP_TIMER)
     wr(SMP_TIMER, 100); time.sleep(0.001)
     log(event='timer', case='100 then 2000 after 1 ms (clocks from the second write)', **timer_trial(bar, 2000, clear_first=False, timeout=0.06))
-    wr(IRQ_SOURCE, IRQ_TIMER)
+    rd(SMP_TIMER)
     wr(SMP_TIMER, 500); time.sleep(0.004)
     log(event='timer', case='500 then 500 again after 4 ms (restart or keep?)', **timer_trial(bar, 500, clear_first=False))
     # 6. periodic or one-shot
@@ -166,10 +169,16 @@ def run_timer(bar, log):
             **timer_trial(bar, n, watch_after=4 * n * 256 / CLK + 0.005))
     # 7. reading 0x2919c while it counts (does it count down? does the read cancel the firing?)
     log(event='timer', case='n=2000 polling 0x2919c as well', **timer_trial(bar, 2000, poll_timer=True))
+    # 7b. the count after a firing with no rewrite: one read of the timer word every ~1 ms
+    r = timer_trial(bar, 200)
+    seq, t0 = [], rd(SMP_TIME)
+    for _ in range(30):
+        t = rd(SMP_TIME); v = rd(SMP_TIMER); seq.append(((t - t0) & 0xffffffff, hex(v))); spin(1000)
+    log(event='timer', case='n=200, then the timer word read every 1 ms (reload? fired bit again?)', reads=seq, **r)
     # 8. bits above 15
-    for n in (0x10000 | 100, 0x80000000 | 100, 0xffff):
-        log(event='timer', case=f'write {n:#x}', **timer_trial(bar, n, timeout=0xffff * 256 / CLK + 0.05))
-    wr(IRQ_SOURCE, IRQ_TIMER)
+    for n in (0x10000 | 100, 0x80000000 | 100, 0x100000 | 100, 0xffff):
+        log(event='timer', case=f'write {n:#x}', **timer_trial(bar, n, timeout=0x110000 * 256 / CLK + 0.05))
+    rd(SMP_TIMER)
     log(event='timer_end', src=hex(rd(IRQ_SOURCE)), timer=hex(rd(SMP_TIMER)))
 
 
