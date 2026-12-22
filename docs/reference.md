@@ -684,7 +684,7 @@ Two period PCs with the SQ2500 under driver 4.06.2048 were recorded playing Half
 
   The canceller's midrange lift in speaker mode is on the card and in the model within half a decibel, and speaker mode is not quieter than headphone mode on the card, which confirms removing the old 5.5 dB speaker-mode cut (Appendix B). The model is 2–3 dB low in the bass and upper treble; with two different play-throughs that is a lead, not yet an error (Plausible).
 
-**The same card in stereo (Strong, 2026-12-22).** Session `20261222-180250-xp-2559-hltram` is the whole ride on the real SQ2500 under XP (patched 2559, Half-Life 1.0.0.9 with the driver's `a3dapi.dll` 3.12, untraced, no CD music), the first full stereo recording from hardware. It was lined up in 16-second windows with earlier recordings and compared in octave bands with the overall level removed (medians over the matched windows, dB against this recording):
+**The same card in stereo (Strong, 2026-12-22).** Session `20261222-180250-xp-2559-hltram` is the whole ride on the real SQ2500 under XP (patched 2559, Half-Life (files of April 1999) with the driver's `a3dapi.dll` 3.12, untraced, no CD music), the first full stereo recording from hardware. It was lined up in 16-second windows with earlier recordings and compared in octave bands with the overall level removed (medians over the matched windows, dB against this recording):
 
 | Band (Hz) | 86Box, 11-15 13:29 | 86Box, 11-15 12:24 | Card, Windows 98 (`hl-play2`) | L/R correlation: this / 86Box 13:29 / 98 |
 | --- | --- | --- | --- | --- |
