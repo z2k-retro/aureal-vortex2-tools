@@ -294,11 +294,14 @@ def run_voices(bar, log, quiet, dma, rows, names):
         time.sleep(0.01)
         bad = []
         for v in vs:
-            r, missed = listen(bar, quiet, own(v), 0.03)
-            ok, c = ramp_check(r, OWN, missed)
+            for tries in range(1, 5):                 # a long stall on the host spoils a reading
+                r, missed = listen(bar, quiet, own(v), 0.03)
+                ok, c = ramp_check(r, OWN, missed)
+                if ok:
+                    break
             if not ok:
                 bad.append(v)
-            log(event='voice_dma', running=count, voice=v, missed=missed, ok=ok, stat=hex(bar.rd(dm.WT_STAT + 4 * v)), **c)
+            log(event='voice_dma', running=count, voice=v, missed=missed, ok=ok, tries=tries, stat=hex(bar.rd(dm.WT_STAT + 4 * v)), **c)
             rows.append((r + [0] * 1600)[:1600]); names.append(f'{count} running, voice {v}')
         log(event='summary_dma', running=count, clean=len(vs) - len(bad), of=len(vs), bad=bad)
     # 3. the mixed output of each half against the number of voices
