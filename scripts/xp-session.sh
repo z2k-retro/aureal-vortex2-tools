@@ -19,7 +19,8 @@
 # Settings (besides vortex-session.sh's own, which all apply):
 #   XP_DIR    [~/xp-qemu]   XP_DISK [$XP_DIR/xp.qcow2]   XP_ISO [$XP_DIR/xpsp3.iso]
 #   QEMU_IMG  [qemu-img next to $QEMU, else on the PATH]
-# For XP the VM gets 1 GB (MEM), a USB tablet for the mouse (TABLET=1) and, with KD=PORT,
+# For XP the VM gets QEMU's standard VGA (VGA=std; XP freezes on the Cirrus default),
+# 1 GB (MEM), a USB tablet for the mouse (TABLET=1) and, with KD=PORT,
 # COM1 on a TCP port for WinDbg. DISK defaults to the clean install; use an overlay for
 # each driver so the install itself stays clean.
 
@@ -42,6 +43,7 @@ note() { echo ">> $*"; }
 export DISK=${DISK:-$XP_DISK}
 export MEM=${MEM:-1024}
 export TABLET=${TABLET:-1}
+export VGA=${VGA:-std}          # XP froze twice on the default Cirrus adapter
 export QEMU
 
 case "${1:-}" in
