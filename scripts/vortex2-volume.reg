@@ -1,0 +1,6 @@
+REGEDIT4
+
+; Vortex 2, driver 2559: start-up master volume -16.5 dB, as XP's own driver uses.
+; The driver reads this in 1/65536 dB; its setup file wrote 12, meaning a slider step.
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\wdm_au8830\Customization]
+"MixInitMasterVol"=dword:ffef8000
