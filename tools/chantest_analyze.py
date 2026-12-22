@@ -130,12 +130,21 @@ def analyze_audio(sess, solos):
     peaks, levels = spectrum_peaks(x, rate, hop, win)
     print(f'\nAUDIO  {len(x) / rate:.1f} s at {rate} Hz\n')
     print(f"{'pass':4} {'buf':>3} {'tone Hz':>8} {'bytes':>6} {'at s':>7} {'L dB':>6} {'R dB':>6} {'R-L':>6} {'flip%':>6} {'resid':>6} {'bad':>5}")
-    # In order: each solo is searched for after the previous one, at most 15 s on (the
-    # guest's clock runs at its own pace, so the log's times only give the order).
-    need, pos = int(0.8 * 20), 0
+    # In order. The guest's clock runs at its own pace, so once two solos are found the
+    # log's times are mapped onto the recording by a straight-line fit and each solo is
+    # looked for near where that puts it; before that, within 15 s after the last one.
+    # A solo with no tone (a buffer the driver accepted but never played) is skipped
+    # without losing the place.
+    need, pos, fits = int(0.8 * 20), 0, []
     for so in solos:
         ok = (np.abs(peaks - so['hz']) < 8) & (levels > -45)
-        lo, hi = pos, (len(ok) if pos == 0 else min(len(ok), pos + 15 * 20))
+        if len(fits) >= 2:
+            (t1, a1), (t2, a2) = fits[0], fits[-1]
+            k = (a2 - a1) / (t2 - t1) if t2 != t1 else 1.0
+            c = (a2 + (so['t'] - t2) * k) * 20
+            lo, hi = max(pos, int(c - 4 * 20)), min(len(ok), int(c + 10 * 20))
+        else:
+            lo, hi = pos, (len(ok) if pos == 0 else min(len(ok), pos + 15 * 20))
         i, found = lo, None
         while i < hi:
             if ok[i]:
@@ -150,6 +159,7 @@ def analyze_audio(sess, solos):
         if not found:
             print(f"{so['pas']:4} {so['buf']:>3} {so['hz']:8.2f} {so['bytes']:>6}  no steady tone where expected"); continue
         pos = found[1]
+        fits.append((so['t'], found[0] / 20))
         i, j = found
         a = i * hop + win // 2 + int(0.15 * rate)
         b = (j - 1) * hop + win // 2 - int(0.15 * rate)
