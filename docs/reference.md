@@ -684,6 +684,22 @@ Two period PCs with the SQ2500 under driver 4.06.2048 were recorded playing Half
 
   The canceller's midrange lift in speaker mode is on the card and in the model within half a decibel, and speaker mode is not quieter than headphone mode on the card, which confirms removing the old 5.5 dB speaker-mode cut (Appendix B). The model is 2–3 dB low in the bass and upper treble; with two different play-throughs that is a lead, not yet an error (Plausible).
 
+**The same card in stereo (Strong, 2026-12-22).** Session `20261222-180250-xp-2559-hltram` is the whole ride on the real SQ2500 under XP (patched 2559, Half-Life 1.0.0.9 with the driver's `a3dapi.dll` 3.12, untraced, no CD music), the first full stereo recording from hardware. It was lined up in 16-second windows with earlier recordings and compared in octave bands with the overall level removed (medians over the matched windows, dB against this recording):
+
+| Band (Hz) | 86Box, 11-15 13:29 | 86Box, 11-15 12:24 | Card, Windows 98 (`hl-play2`) | L/R correlation: this / 86Box 13:29 / 98 |
+| --- | --- | --- | --- | --- |
+| 40–80 | −0.5 | −5.2 | +0.7 | 0.28 / 0.08 / −0.22 |
+| 80–160 | +0.8 | −3.1 | +0.7 | −0.27 / 0.09 / −0.41 |
+| 160–320 | +0.2 | +0.9 | 0.0 | −0.51 / −0.34 / −0.45 |
+| 320–640 | −0.1 | −0.2 | −0.4 | −0.31 / −0.24 / −0.35 |
+| 640–1280 | −0.4 | +0.2 | −1.2 | 0.70 / 0.64 / 0.51 |
+| 1.3–2.6 k | −0.7 | −0.1 | −0.8 | 0.78 / 0.68 / 0.70 |
+| 2.6–5.1 k | −1.3 | −0.2 | −0.6 | −0.14 / −0.44 / −0.20 |
+| 5.1–10 k | −0.2 | −0.1 | −0.3 | −0.16 / −0.16 / −0.08 |
+| 10–16 k | 0.0 | −0.2 | −0.1 | −0.63 / −0.59 / −0.36 |
+
+The left/right balance follows the card from window to window (correlation about 0.9 between 80 and 640 Hz and above 5 kHz for the 13:29 run). The bass shortfall of the 12:24 run is not explained; the 13:29 run does not have it. The two 86Box recordings are builds of that date, not 1.0, and the player looks around differently in each ride. XP against 98 shows no broad treble difference, so the unused reflection filter noted above does not change the overall tone measurably.
+
 What these recordings cannot show: the out-of-phase bass the canceller adds (summing the outputs cancels it), and whether the card saturates on Half-Life's loudest moments in speaker mode as the model does. Replaying one 86Box session through the 0.3 and 0.4 models (the old fitted canceller and the decoded one) gave 0.4 4.5 dB louder, much less correlated between the outputs below 160 Hz (0.7 to 0.1), and touching full scale in 13 of 310 seconds (once in 0.3). That is the decoded arithmetic at the driver's levels; it has not been checked against a card at full level.
 
 ### Game note: SiN's dropped dialogue and its "reverb engine" (Strong)
