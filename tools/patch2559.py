@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""patch2559: make Aureal's last Windows 2000 driver (2559) refuse a stereo hardware
-buffer that it has no room to play (Z2k Retro, Aureal Vortex 2 project).
+"""patch2559: two fixes for Aureal's last Windows 2000 driver (2559), which also runs on
+Windows XP (Z2k Retro, Aureal Vortex 2 project).
 
+1. Stereo buffers it has no room to play.
 The Vortex 2 has 16 sample-rate converters and a stereo stream takes two. The 2559 driver
 claims them only when a stream starts, so it accepts any number of stereo buffers and
 then fails at Play, when a game can no longer fall back to software mixing. The driver
@@ -11,6 +12,11 @@ built into Windows XP checks first. This adds a check of our own when a stream i
 
 Mono streams, recording and compressed audio are left alone (mono streams move to
 wavetable voices when the converters run out, which XP's built-in driver does not do).
+
+2. The 17th 3D sound. The chip places 16 sounds in 3D. The driver has code to play further
+ones as panned 2D sounds (CVort3dWave::Render2d), but its set-up routine gives up when the
+16 slots are taken, before that code can be reached, so a 17th 3D sound is silent. The
+patch sends the set-up on to the ordinary path: a free converter, else a wavetable voice.
 
 The input is your own copy of the driver: Admaud30.sys from the 2559 package, or
 au8830.sys from the "2568" package, which is the same file. It is not changed; the
@@ -24,6 +30,9 @@ MD5 = "19c2658f202c1c4297b9e0ddbbae5f0f"
 HOOK = 0x10eeb                    # in CAdmRm::AcquireAdmObject, before the stream is allocated
 HOOK_OLD = bytes.fromhex("685354524d")
 HOOK_NEW = bytes.fromhex("e920ee0100")
+SLOTS = 0x323a9                   # in CAdbTopology::SetupTopology, where no 3D slot was free
+SLOTS_OLD = bytes.fromhex("5f5e5db80a")
+SLOTS_NEW = bytes.fromhex("e991020000")
 CAVE = 0x2fd10                    # CDmaCore::PurgeScheduledBuffers, which nothing calls
 CAVE_CODE = bytes.fromhex(
     "837c2444000f85e10000008b54242885d20f84d500000066837a40010f85ca00000066837a42"
@@ -56,6 +65,8 @@ def main():
         sys.exit("write the patched driver to a different file")
     assert b[HOOK:HOOK + 5] == HOOK_OLD
     b[HOOK:HOOK + 5] = HOOK_NEW
+    assert b[SLOTS:SLOTS + 5] == SLOTS_OLD
+    b[SLOTS:SLOTS + 5] = SLOTS_NEW
     b[CAVE:CAVE + len(CAVE_CODE)] = CAVE_CODE
     field = struct.unpack_from("<I", b, 0x3c)[0] + 24 + 64
     struct.pack_into("<I", b, field, pe_checksum(b, field))   # Windows checks it for drivers
