@@ -23,7 +23,11 @@
      D  22.05 kHz stereo 8-bit, odd lengths
      S  as B, but static buffers (DSBCAPS_STATIC)
    The odd lengths are there so the buffers do not all start on 4 KB boundaries.
-   No buffer falls back to software (that would not use a card channel).
+   No buffer falls back to software (that would not use a card channel), except in pass F.
+
+   Pass F runs only when asked for ("chantest.exe F"). It opens 12 stereo buffers the way a
+   game does, without insisting on hardware, and logs where each one landed (hw or sw) and
+   whether it plays. Every buffer should be heard in its solo.
 
    About 6 minutes with ~30 buffers per pass. Nothing to do once started; a box appears at
    the end. Logs to CHANTEST.LOG on the first hard disk after C: (the results disk), else C:.
@@ -102,6 +106,7 @@ static const PASS passes[] = {
     { 'C', 22050, 1, 16, 0, "22.05 kHz mono 16-bit, odd lengths" },
     { 'D', 22050, 2,  8, 0, "22.05 kHz stereo 8-bit, odd lengths" },
     { 'S', 44100, 2, 16, 1, "44.1 kHz stereo 16-bit, odd lengths, static" },
+    { 'F', 44100, 2, 16, 0, "44.1 kHz stereo 16-bit, hardware or software, 12 buffers" },
 };
 
 static LPDIRECTSOUND g_ds;
@@ -140,7 +145,7 @@ static int open_buffers(const PASS *p) {
     wf.wFormatTag = WAVE_FORMAT_PCM; wf.nChannels = (WORD)p->ch; wf.nSamplesPerSec = p->rate;
     wf.wBitsPerSample = (WORD)p->bits; wf.nBlockAlign = (WORD)(p->ch * p->bits / 8);
     wf.nAvgBytesPerSec = p->rate * wf.nBlockAlign;
-    for (i = 0; i < MAXBUF; i++) {
+    for (i = 0; i < (p->name == 'F' ? 12 : MAXBUF); i++) {
         BUF *x = &g_buf[i];
         double target = 400.0 + 40.0 * i;
         memset(x, 0, sizeof *x);
@@ -149,7 +154,7 @@ static int open_buffers(const PASS *p) {
         x->cycles = (DWORD)(target * x->frames / p->rate + 0.5);
         x->mhz    = (long)((double)x->cycles * p->rate * 1000.0 / x->frames + 0.5);
         memset(&d, 0, sizeof d); d.dwSize = sizeof d;
-        d.dwFlags = DSBCAPS_LOCHARDWARE | DSBCAPS_GETCURRENTPOSITION2 | (p->is_static ? DSBCAPS_STATIC : 0);
+        d.dwFlags = (p->name == 'F' ? DSBCAPS_GLOBALFOCUS : DSBCAPS_LOCHARDWARE) | DSBCAPS_GETCURRENTPOSITION2 | (p->is_static ? DSBCAPS_STATIC : 0);
         d.dwBufferBytes = x->bytes; d.lpwfxFormat = &wf;
         hr = IDirectSound_CreateSoundBuffer(g_ds, &d, &x->b, NULL);
         if (FAILED(hr)) {
@@ -159,7 +164,13 @@ static int open_buffers(const PASS *p) {
         fill(p, x, 0);
         hr = IDirectSoundBuffer_Play(x->b, 0, 0, DSBPLAY_LOOPING);
         L_begin(); L_s("OPEN pass="); g_line[g_pos++] = p->name; L_s(" buf="); L_i(i); L_s(" frames="); L_i(x->frames);
-        L_s(" bytes="); L_i(x->bytes); L_s(" cycles="); L_i(x->cycles); L_s(" mhz="); L_i(x->mhz); L_s(" play_hr="); L_x(hr); L_end();
+        L_s(" bytes="); L_i(x->bytes); L_s(" cycles="); L_i(x->cycles); L_s(" mhz="); L_i(x->mhz); L_s(" play_hr="); L_x(hr);
+        if (p->name == 'F') {
+            DSBCAPS bc; memset(&bc, 0, sizeof bc); bc.dwSize = sizeof bc;
+            IDirectSoundBuffer_GetCaps(x->b, &bc);
+            L_s((bc.dwFlags & DSBCAPS_LOCHARDWARE) ? " in=hw" : (bc.dwFlags & DSBCAPS_LOCSOFTWARE) ? " in=sw" : " in=?");
+        }
+        L_end();
         n++;
         wait_ms(150);   /* apart in time, so the trace shows the order channels were taken */
     }
@@ -172,12 +183,13 @@ static void close_buffers(int n) {
 }
 
 static void solo(const PASS *p, int i) {
-    BUF *x = &g_buf[i];
+    BUF *x = &g_buf[i]; HRESULT hr;
     IDirectSoundBuffer_Stop(x->b);
     fill(p, x, 1);
     IDirectSoundBuffer_SetCurrentPosition(x->b, 0);
-    IDirectSoundBuffer_Play(x->b, 0, 0, DSBPLAY_LOOPING);
+    hr = IDirectSoundBuffer_Play(x->b, 0, 0, DSBPLAY_LOOPING);
     L_begin(); L_s("SOLO pass="); g_line[g_pos++] = p->name; L_s(" buf="); L_i(i); L_s(" mhz="); L_i(x->mhz);
+    L_s(" play_hr="); L_x(hr);
     L_s(" bytes="); L_i(x->bytes); L_end();
     wait_ms(SOLO_MS);
     IDirectSoundBuffer_Stop(x->b);
@@ -240,7 +252,7 @@ void entry(void) {
     L_s(" hw_3d max="); L_i(caps.dwMaxHw3DAllBuffers); L_end();
 
     for (k = 0; k < (int)(sizeof passes / sizeof passes[0]); k++) {
-        int run = nw == 0;
+        int run = nw == 0 && passes[k].name != 'F';
         for (i = 0; i < nw; i++) if (want[i] == passes[k].name) run = 1;
         if (run) run_pass(&passes[k]);
     }
