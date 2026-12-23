@@ -39,6 +39,7 @@
 #                guest (near native speed); for installs and listening tests [1]
 #   MEM          guest memory in MB [256]
 #   CPU          QEMU CPU model [pentium3]
+#   SMP          number of processor cores the guest sees [1]
 #   BOOT_CD=1    boot from EXTRA_CD (for installing an OS) [off]
 #   TABLET=1     USB tablet for the mouse (absolute pointer; Windows 2000/XP) [off]
 #   KD=PORT      guest COM1 as a TCP server on 127.0.0.1:PORT, for WinDbg kernel
@@ -68,6 +69,7 @@ V3ROM=${V3ROM:-$HOME/roms/3k12sd.rom}
 TRACE=${TRACE:-1}
 MEM=${MEM:-256}
 CPU=${CPU:-pentium3}
+SMP=${SMP:-1}
 BOOT_CD=${BOOT_CD:-0}
 TABLET=${TABLET:-0}
 KD=${KD:-}
@@ -233,6 +235,7 @@ cmd_run() {
 
     local args=(
         -machine pc,hpet=off -accel "$ACCEL" -cpu "$CPU" -m "$MEM"
+        -smp "$SMP,sockets=1,cores=$SMP,threads=1"
         -rtc base=localtime -display sdl -nic none
         -drive "file=$DISK,format=qcow2,if=ide"
         -msg timestamp=on -D "$dir/qemu-trace.log"
@@ -260,6 +263,7 @@ cmd_run() {
     [ -n "${EXTRA_DISK:-}" ] && args+=(-drive "file=$EXTRA_DISK,format=raw,if=ide,index=1,snapshot=off")
 
     note "session folder: $dir"
+    note "processor cores: $SMP"
     select_port
     set_mixer
     [ "${MIXER_CARD:-0}" = none ] || amixer -c "${MIXER_CARD:-0}" scontents > "$dir/mixer.txt" 2>/dev/null
